@@ -1,7 +1,5 @@
 import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
-import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import * as AIError from "../error";
-import { ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA } from "../registry/oauth/google-antigravity";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -15,6 +13,27 @@ import type {
 	UsageWindow,
 } from "../usage";
 import { DAY_MS, HOUR_MS, parseIsoTimestamp, WEEK_MS } from "./shared";
+
+const ANTIGRAVITY_LOAD_CODE_ASSIST_METADATA = Object.freeze({
+	ideType: "ANTIGRAVITY",
+});
+
+const DEFAULT_ANTIGRAVITY_VERSION = "2.26.0";
+const ANTIGRAVITY_BUILDS: Partial<Record<NodeJS.Platform, { os: string; arch: string }>> = {
+	darwin: { os: "darwin", arch: "arm64" },
+	linux: { os: "linux", arch: "amd64" },
+	win32: { os: "windows", arch: "amd64" },
+};
+
+function getAntigravityHeaders(): { "User-Agent": string; "Accept-Encoding": string } {
+	const version = process.env.PI_AI_ANTIGRAVITY_VERSION || DEFAULT_ANTIGRAVITY_VERSION;
+	const cl = process.env.PI_AI_ANTIGRAVITY_CL || "1005016104";
+	const host = ANTIGRAVITY_BUILDS[process.platform] ?? { os: "linux", arch: "amd64" };
+	const os = process.env.PI_AI_ANTIGRAVITY_OS || host.os;
+	const arch = process.env.PI_AI_ANTIGRAVITY_ARCH || host.arch;
+	const userAgent = `antigravity/hub/${version} (aidev_client; os_type=${os}; arch=${arch}; cl=${cl})`;
+	return { "User-Agent": userAgent, "Accept-Encoding": "gzip" };
+}
 
 // (Refresh is the sole responsibility of AuthStorage; no provider-direct refresh here.)
 
@@ -730,7 +749,7 @@ export const antigravityCliUsageProvider: UsageProvider = {
 
 /** Map an Antigravity model id to its backend quota-counter key. */
 export function getAntigravityCounterKeyForModel(modelId: string | undefined): string | undefined {
-	return modelId ? quotaTierFor("google-antigravity", modelId) : undefined;
+	return modelId ? quotaTierFor("antigravity-cli", modelId) : undefined;
 }
 
 function getAntigravityCounterLimits(report: UsageReport, counterKey: string): UsageLimit[] {

@@ -711,6 +711,51 @@ describe("antigravity ranking strategy", () => {
 		expect(secondary).toBeUndefined();
 	});
 
+	it("isolates antigravity-cli Gemini weekly blocks from Claude models and heals when quota resets", () => {
+		const geminiWeekly = {
+			...makeLimit(0, "Gemini Weekly"),
+			id: "antigravity-cli:google:default:gemini-weekly",
+			status: "exhausted" as const,
+		};
+		const claudeWeekly = {
+			...makeLimit(0.85, "Claude Weekly"),
+			id: "antigravity-cli:anthropic:default:3p-weekly",
+			status: "ok" as const,
+		};
+		const exhaustedReport = {
+			provider: "antigravity-cli" as const,
+			fetchedAt: Date.now(),
+			limits: [geminiWeekly, claudeWeekly],
+		};
+
+		// A 429 on Gemini Neon writes to counter:google, never counter:anthropic or the provider-wide bucket.
+		expect(antigravityRankingStrategy.blockScope?.({ modelId: "gemini-4-neon" })).toBe("counter:google");
+		expect(antigravityRankingStrategy.blockScope?.({ modelId: "claude-opus-5-5" })).toBe("counter:anthropic");
+		expect(antigravityRankingStrategy.blockScope?.({ modelId: undefined })).toBe("counter:unknown");
+
+		// Scoping for Claude Opus 5.5 only inspects the Anthropic bucket (healthy), not the exhausted Gemini bucket.
+		const claudeLimits = antigravityRankingStrategy.scopeLimits?.(exhaustedReport, { modelId: "claude-opus-5-5" });
+		expect(claudeLimits?.map(l => l.id)).toEqual(["antigravity-cli:anthropic:default:3p-weekly"]);
+		const geminiLimits = antigravityRankingStrategy.scopeLimits?.(exhaustedReport, { modelId: "gemini-4-neon" });
+		expect(geminiLimits?.map(l => l.id)).toEqual(["antigravity-cli:google:default:gemini-weekly"]);
+
+		// When Gemini weekly quota resets, healableBlockScopes exposes counter:google with the recovered limit.
+		const recoveredReport = {
+			provider: "antigravity-cli" as const,
+			fetchedAt: Date.now(),
+			limits: [
+				{ ...geminiWeekly, amount: { ...geminiWeekly.amount, remaining: 100, used: 0 }, status: "ok" as const },
+				claudeWeekly,
+			],
+		};
+		const healable = antigravityRankingStrategy.healableBlockScopes?.(recoveredReport) ?? [];
+		const googleScope = healable.find(s => s.blockScope === "counter:google");
+		const anthropicScope = healable.find(s => s.blockScope === "counter:anthropic");
+		expect(googleScope?.limits.map(l => l.id)).toEqual(["antigravity-cli:google:default:gemini-weekly"]);
+		expect(googleScope?.limits[0]?.status).toBe("ok");
+		expect(anthropicScope?.limits.map(l => l.id)).toEqual(["antigravity-cli:anthropic:default:3p-weekly"]);
+	});
+
 	it("returns undefined windows when the credential has no usage limits", () => {
 		const report = {
 			provider: "google-antigravity" as const,
