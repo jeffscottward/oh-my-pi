@@ -4,9 +4,11 @@
  * omp credential store remains the durable owner of exported OAuth grants.
  */
 import { createHash, randomUUID } from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { withFileLock } from "@oh-my-pi/pi-utils";
+import { scheduler } from "node:timers/promises";
+import { type FileLockHandle, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import * as AIError from "../../error";
 import type { OAuthCredentials } from "../../registry/oauth/types";
@@ -16,8 +18,11 @@ const PROVIDER = "antigravity-cli";
 // ACP stores credentials under app-data-dir, whose default is the
 // antigravity-cli subdirectory of --gemini-dir (not directly in gemini-dir).
 const TOKEN_FILE = path.join("antigravity-cli", "antigravity-oauth-token");
+const MAX_TOKEN_FILE_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 const EXPIRY_SKEW_MS = 60_000;
+const STAGE_LOCK_RETRIES = 600;
+const STAGE_LOCK_RETRY_DELAY_MS = 100;
 // These public installed-application credentials match agy's getOauthParams
 // consumer branch, not Gemini CLI's different OAuth client.
 export const AGY_OAUTH_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
@@ -90,7 +95,7 @@ export async function exportAgyCredentials(geminiDir: string): Promise<OAuthCred
 	let contents: string;
 	try {
 		const file = path.join(geminiDir, TOKEN_FILE);
-		if ((await fs.stat(file)).size > 1024 * 1024) throw new Error();
+		if ((await fs.stat(file)).size > MAX_TOKEN_FILE_BYTES) throw new Error();
 		contents = await fs.readFile(file, "utf8");
 	} catch {
 		throw invalid("Antigravity CLI did not write its isolated credential file; sign in again");
@@ -155,33 +160,150 @@ export function agyCredentialEnv(): Record<string, string> {
 	return { SSH_TTY: "omp-agy-file-auth" };
 }
 
+export interface StageAgyCredentialsOptions {
+	lockRetries?: number;
+	lockRetryDelayMs?: number;
+	signal?: AbortSignal;
+	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+interface StagedTokenPayload {
+	access_token: string;
+	token_type: "Bearer";
+	refresh_token: string | undefined;
+	expiry: string;
+}
+
+function assertNotSymlinkOrNonDirSync(dirPath: string, allowMissing: boolean): void {
+	try {
+		const st = fsSync.lstatSync(dirPath);
+		if (!st.isDirectory()) throw new Error("not a real directory");
+	} catch (error) {
+		if (allowMissing && (error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+		throw error;
+	}
+}
+
+function isStagedMatchSync(
+	geminiDir: string,
+	file: string,
+	token: StagedTokenPayload,
+	email: string | undefined,
+): boolean {
+	try {
+		const dirStat = fsSync.lstatSync(geminiDir);
+		const parentStat = fsSync.lstatSync(path.dirname(file));
+		const fileStat = fsSync.lstatSync(file);
+		if (!dirStat.isDirectory() || !parentStat.isDirectory() || !fileStat.isFile()) {
+			return false;
+		}
+		if (fileStat.size > MAX_TOKEN_FILE_BYTES) {
+			return false;
+		}
+		if (process.platform !== "win32") {
+			if ((dirStat.mode & 0o777) !== 0o700) return false;
+			if ((parentStat.mode & 0o777) !== 0o700) return false;
+			if ((fileStat.mode & 0o777) !== 0o600) return false;
+		}
+		const staged = record(json(fsSync.readFileSync(file, "utf8")));
+		const stagedToken = record(staged?.token);
+		return (
+			staged?.auth_method === "consumer" &&
+			stagedToken?.access_token === token.access_token &&
+			stagedToken.token_type === token.token_type &&
+			stagedToken.refresh_token === token.refresh_token &&
+			stagedToken.expiry === token.expiry &&
+			staged.id_token_email === email
+		);
+	} catch {
+		return false;
+	}
+}
+
+function stagingTimeoutError(): AIError.OAuthError {
+	return new AIError.OAuthError("Could not stage the isolated Antigravity CLI account credentials", {
+		kind: "timeout",
+		provider: PROVIDER,
+	});
+}
+
 /**
  * Atomically import a resolved grant into the account's private --gemini-dir.
- * Replacement and readback hold one lock for that directory, so a concurrent
- * stage cannot swap the shared token file between the rename and the check.
+ * Steady-state turns take a lock-free fast path when the on-disk file and modes
+ * already match. Replacement and readback hold one lock inside a single
+ * synchronous stack frame (zero awaits or microtask hops while locked) so a
+ * concurrent event-loop stall cannot starve other OMP processes.
  * The caller must use agyCredentialEnv and agyCredentialKey-isolated directories.
  * Broker refresh sentinels are NEVER sent to Google: the host must reload its
  * persisted conversation when agyCredentialVersion changes after broker refresh.
  */
-export async function stageAgyCredentials(apiKey: string, geminiDir: string): Promise<void> {
+export async function stageAgyCredentials(
+	apiKey: string,
+	geminiDir: string,
+	options: StageAgyCredentialsOptions = {},
+): Promise<void> {
+	options.signal?.throwIfAborted();
 	const credentials = parseAgyApiKey(apiKey);
 	agyCredentialKey(apiKey);
 	if (credentials.expires <= Date.now()) throw invalid("Antigravity CLI credentials must be refreshed before use");
-	const token = {
+	if (!nonempty(geminiDir)) throw invalid("Could not stage the isolated Antigravity CLI account credentials");
+	// Normalize with path.resolve so trailing slashes (e.g. "/path/link/") cannot
+	// cause POSIX lstat(2) to follow a symlinked geminiDir.
+	const dir = path.resolve(geminiDir);
+	const token: StagedTokenPayload = {
 		access_token: credentials.access,
 		token_type: "Bearer",
 		refresh_token: credentials.refresh === REMOTE_REFRESH_SENTINEL ? undefined : credentials.refresh,
 		expiry: new Date(credentials.expires).toISOString(),
 	};
-	const file = path.join(geminiDir, TOKEN_FILE);
+	const file = path.join(dir, TOKEN_FILE);
+	// Lock-free fast path: atomic write+rename guarantees readers see a complete file.
+	if (isStagedMatchSync(dir, file, token, credentials.email)) {
+		return;
+	}
 	const temporary = `${file}.${randomUUID()}.tmp`;
+	const retries =
+		typeof options.lockRetries === "number" && Number.isFinite(options.lockRetries)
+			? Math.max(1, Math.trunc(options.lockRetries))
+			: STAGE_LOCK_RETRIES;
+	const retryDelayMs =
+		typeof options.lockRetryDelayMs === "number" && Number.isFinite(options.lockRetryDelayMs)
+			? Math.max(0, options.lockRetryDelayMs)
+			: STAGE_LOCK_RETRY_DELAY_MS;
+	const sleep = options.sleep ?? ((ms, signal) => scheduler.wait(ms, signal ? { signal } : undefined));
 	try {
-		// Non-Linux locks create `${geminiDir}.lock` beside this directory.
+		assertNotSymlinkOrNonDirSync(dir, true);
+		assertNotSymlinkOrNonDirSync(path.dirname(file), true);
+		// Non-Linux locks create `${dir}.lock` beside this directory.
 		await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-		await withFileLock(geminiDir, async () => {
-			await fs.chmod(geminiDir, 0o700);
-			await fs.chmod(path.dirname(file), 0o700);
-			await fs.writeFile(
+		let lock: FileLockHandle | null = null;
+		for (let attempt = 0; attempt < retries; attempt++) {
+			options.signal?.throwIfAborted();
+			lock = tryAcquireFileLock(dir);
+			if (lock) break;
+			if (attempt + 1 < retries) {
+				await sleep(retryDelayMs, options.signal);
+			}
+		}
+		if (!lock) {
+			throw stagingTimeoutError();
+		}
+		// Hold the cross-process lock inside one unbroken synchronous stack frame
+		// (zero awaits, zero microtask hops) so synchronous work in this process
+		// cannot stall lock.release() and starve concurrent OMP sessions.
+		let wroteTemporary = false;
+		try {
+			if (isStagedMatchSync(dir, file, token, credentials.email)) {
+				return;
+			}
+			assertNotSymlinkOrNonDirSync(dir, false);
+			assertNotSymlinkOrNonDirSync(path.dirname(file), false);
+			if (process.platform !== "win32") {
+				fsSync.chmodSync(dir, 0o700);
+				fsSync.chmodSync(path.dirname(file), 0o700);
+			}
+			wroteTemporary = true;
+			fsSync.writeFileSync(
 				temporary,
 				JSON.stringify({ token, auth_method: "consumer", id_token_email: credentials.email }),
 				{
@@ -189,25 +311,25 @@ export async function stageAgyCredentials(apiKey: string, geminiDir: string): Pr
 					flag: "wx",
 				},
 			);
-			await fs.rename(temporary, file);
+			fsSync.renameSync(temporary, file);
+			wroteTemporary = false;
 			// Check only local bytes; never send an identity-probing inference request.
 			// The directory lock is still held, so these bytes are this caller's grant.
-			const staged = record(json(await fs.readFile(file, "utf8")));
-			const stagedToken = record(staged?.token);
-			if (
-				staged?.auth_method !== "consumer" ||
-				stagedToken?.access_token !== token.access_token ||
-				stagedToken.refresh_token !== token.refresh_token ||
-				stagedToken.expiry !== token.expiry ||
-				staged.id_token_email !== credentials.email
-			) {
+			if (!isStagedMatchSync(dir, file, token, credentials.email)) {
 				throw new Error();
 			}
-		});
-	} catch {
+		} finally {
+			if (wroteTemporary) {
+				try {
+					fsSync.rmSync(temporary, { force: true });
+				} catch {}
+			}
+			lock.release();
+		}
+	} catch (error) {
+		if (options.signal?.aborted) throw error;
+		if (error instanceof AIError.OAuthError && error.kind === "timeout") throw error;
 		throw invalid("Could not stage the isolated Antigravity CLI account credentials");
-	} finally {
-		await fs.rm(temporary, { force: true }).catch(() => {});
 	}
 }
 
