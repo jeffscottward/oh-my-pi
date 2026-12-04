@@ -322,6 +322,9 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 				selector.resetRoundRobin(provider);
 				affinity.clearProvider(provider);
 			},
+			onClearInMemoryBlocks: (credentialId, mode) => {
+				blocks.clearInMemory(credentialId, mode);
+			},
 		});
 		const usageProviders = options.usageProviderResolver ?? defaultUsageProvider;
 		// Key reports by the effective provider (runtime extension override first), so an

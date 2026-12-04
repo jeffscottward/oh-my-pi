@@ -1333,16 +1333,28 @@ export function resolveExplicitModelRole(
 }
 
 function isSessionInheritedAgentPattern(value: string): boolean {
+	const prefixLength = modelRoleAliasPrefixLength(value);
+	const base =
+		prefixLength === undefined ? value : splitThinkingSuffix(value, prefixLength, MAX_THINKING_SUFFIX_OPTIONS).base;
 	return (
-		value === DEFAULT_MODEL_ROLE ||
-		value === formatModelRoleAlias(DEFAULT_MODEL_ROLE) ||
-		value === DEFAULT_MODEL_ROLE_ALIAS ||
-		value === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}${DEFAULT_MODEL_ROLE}` ||
-		value === formatModelRoleAlias("task") ||
-		value === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
+		base === DEFAULT_MODEL_ROLE ||
+		base === formatModelRoleAlias(DEFAULT_MODEL_ROLE) ||
+		base === DEFAULT_MODEL_ROLE_ALIAS ||
+		base === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}${DEFAULT_MODEL_ROLE}` ||
+		base === formatModelRoleAlias("task") ||
+		base === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
 	);
 }
 
+function sessionInheritedRoleLookup(
+	settings: Settings | undefined,
+	sessionDefault: string | undefined,
+): ModelRoleLookup | undefined {
+	if (!sessionDefault || !settings?.getModelRole(DEFAULT_MODEL_ROLE)?.trim()) return settings;
+	return {
+		getModelRole: role => (role === DEFAULT_MODEL_ROLE ? sessionDefault : settings.getModelRole(role)),
+	};
+}
 function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
 	return role === "smol" || role === "slow";
 }
@@ -1526,34 +1538,48 @@ function resolveEffectiveAgentModelSelection(
 	options: AgentModelPatternResolutionOptions,
 ): EffectiveAgentModelSelection {
 	const { requestModel, settingsOverride, agentModel, settings, activeModelPattern, fallbackModelPattern } = options;
+	const sessionDefault = activeModelPattern?.trim() || fallbackModelPattern?.trim() || undefined;
+	const roleLookup = sessionInheritedRoleLookup(settings, sessionDefault);
 
-	const requestPatterns = resolveConfiguredModelPatterns(requestModel, settings);
+	const requestPatterns = resolveConfiguredModelPatterns(requestModel, roleLookup);
 	if (requestPatterns.length > 0) {
 		return { source: requestModel, patterns: requestPatterns };
 	}
 
-	const overridePatterns = resolveConfiguredModelPatterns(settingsOverride, settings);
+	const overridePatterns = resolveConfiguredModelPatterns(settingsOverride, roleLookup);
 	if (overridePatterns.length > 0) {
 		return { source: settingsOverride, patterns: overridePatterns };
 	}
 
 	const normalizedAgentPatterns = normalizeModelPatternList(agentModel);
-	const configuredAgentPatterns = resolveConfiguredModelPatterns(agentModel, settings);
+	const configuredAgentPatterns = resolveConfiguredModelPatterns(agentModel, roleLookup);
 	const singleAgentPattern = normalizedAgentPatterns.length === 1 ? normalizedAgentPatterns[0] : undefined;
 	const agentInheritsSessionModel = singleAgentPattern ? isSessionInheritedAgentPattern(singleAgentPattern) : false;
+	const singlePatternPrefixLength = singleAgentPattern ? modelRoleAliasPrefixLength(singleAgentPattern) : undefined;
+	const singlePatternSplit =
+		singleAgentPattern && singlePatternPrefixLength !== undefined
+			? splitThinkingSuffix(singleAgentPattern, singlePatternPrefixLength, MAX_THINKING_SUFFIX_OPTIONS)
+			: undefined;
+	const singlePatternBase = singlePatternSplit?.base ?? singleAgentPattern;
+	const singlePatternLevel = singlePatternSplit?.level;
 	if (configuredAgentPatterns.length > 0) {
 		if (
-			singleAgentPattern === formatModelRoleAlias("task") ||
-			singleAgentPattern === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
+			singlePatternBase === formatModelRoleAlias("task") ||
+			singlePatternBase === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
 		) {
 			return { source: agentModel, patterns: configuredAgentPatterns };
 		}
 		if (!agentInheritsSessionModel) return { source: agentModel, patterns: configuredAgentPatterns };
 	}
 
-	const fallback =
-		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
-	return { patterns: resolveConfiguredModelPatterns(fallback, settings) };
+	const fallback = sessionDefault || settings?.getModelRole("default")?.trim() || "";
+	const fallbackPatterns = resolveConfiguredModelPatterns(fallback, settings);
+	return {
+		patterns:
+			agentInheritsSessionModel && singlePatternLevel
+				? fallbackPatterns.map(pattern => `${pattern}:${singlePatternLevel}`)
+				: fallbackPatterns,
+	};
 }
 
 /** Effective agent model patterns paired with the pre-expansion role alias behind them. */

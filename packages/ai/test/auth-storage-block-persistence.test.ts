@@ -530,4 +530,227 @@ describe("AuthStorage credential block persistence", () => {
 			close(migratedStore);
 		}
 	});
+
+	it("clears account-policy and auth blocks on manual re-login while preserving sibling and quota blocks", async () => {
+		const agyProvider = "antigravity-cli";
+		const agyProviderKey = "antigravity-cli:oauth";
+		const quotaScope = "antigravity-cli:google:default:gemini-weekly";
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		await store.saveOAuth(agyProvider, oauthCredential("1"));
+		await store.saveOAuth(agyProvider, oauthCredential("2"));
+		const rows = store.listAuthCredentials(agyProvider);
+		const firstId = rows[0]!.id;
+		const secondId = rows[1]!.id;
+		const storage = new AuthStorage(store);
+		await storage.credentials.reload();
+		try {
+			// Seed stale TOS account-policy, model-policy, auth, and quota blocks on account 1,
+			// plus an account-policy block on sibling account 2.
+			storage.blocks.upsert({
+				credentialId: firstId,
+				providerKey: agyProviderKey,
+				blockScope: "account-policy",
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+			storage.blocks.upsert({
+				credentialId: firstId,
+				providerKey: agyProviderKey,
+				blockScope: "model-policy:gemini-4-neon",
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+			storage.blocks.upsert({
+				credentialId: firstId,
+				providerKey: agyProviderKey,
+				blockScope: "auth",
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+			storage.blocks.upsert({
+				credentialId: firstId,
+				providerKey: agyProviderKey,
+				blockScope: quotaScope,
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+			storage.blocks.upsert({
+				credentialId: secondId,
+				providerKey: agyProviderKey,
+				blockScope: "account-policy",
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+
+			// Routine OAuth token refresh (updateAuthCredential) must NOT clear account-policy blocks.
+			store.updateAuthCredential(firstId, { ...oauthCredential("1"), access: "refreshed-access-1" });
+			expect(store.getCredentialBlock(firstId, agyProviderKey, "account-policy")).toBe(FUTURE_BLOCK_MS);
+
+			// Manual re-login (upsert) updates the matching row and clears policy/auth blocks for that account.
+			await storage.credentials.upsert(agyProvider, {
+				...oauthCredential("1"),
+				access: "relogged-access-1",
+				authorizedAt: Date.now(),
+			});
+			const remainingRows = readCredentialBlockRows(dbPath);
+			// SELECT confirms no account-policy, model-policy, or auth blocks remain for the re-logged account.
+			expect(
+				remainingRows.filter(row => row.credential_id === firstId && row.block_scope === "account-policy"),
+			).toEqual([]);
+			expect(
+				remainingRows.filter(
+					row => row.credential_id === firstId && row.block_scope === "model-policy:gemini-4-neon",
+				),
+			).toEqual([]);
+			expect(remainingRows.filter(row => row.credential_id === firstId && row.block_scope === "auth")).toEqual([]);
+			// Quota block on account 1 and account-policy block on untouched sibling account 2 remain intact.
+			expect(remainingRows).toEqual([
+				expect.objectContaining({ credential_id: firstId, provider_key: agyProviderKey, block_scope: quotaScope }),
+				expect.objectContaining({
+					credential_id: secondId,
+					provider_key: agyProviderKey,
+					block_scope: "account-policy",
+				}),
+			]);
+			// Account 1 is immediately selectable for Claude models (whose scope is not blocked) in the same process.
+			const key = await storage.keys.get(agyProvider, "relogin-session", { modelId: "claude-opus-5-5" });
+			expect(key).toBeDefined();
+			expect(JSON.parse(key!)).toMatchObject({ token: "relogged-access-1" });
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("clears all persisted and in-memory blocks for an account on manual logout without touching siblings", async () => {
+		const agyProvider = "antigravity-cli";
+		const agyProviderKey = "antigravity-cli:oauth";
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		await store.saveOAuth(agyProvider, oauthCredential("1"));
+		await store.saveOAuth(agyProvider, oauthCredential("2"));
+		const rows = store.listAuthCredentials(agyProvider);
+		const firstId = rows[0]!.id;
+		const secondId = rows[1]!.id;
+		const storage = new AuthStorage(store);
+		await storage.credentials.reload();
+		try {
+			storage.blocks.upsert({
+				credentialId: firstId,
+				providerKey: agyProviderKey,
+				blockScope: "account-policy",
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+			storage.blocks.upsert({
+				credentialId: secondId,
+				providerKey: agyProviderKey,
+				blockScope: "account-policy",
+				blockedUntilMs: FUTURE_BLOCK_MS,
+			});
+
+			expect(await storage.credentials.removeById(agyProvider, firstId)).toBe(true);
+			expect(readCredentialBlockRows(dbPath)).toEqual([
+				expect.objectContaining({
+					credential_id: secondId,
+					provider_key: agyProviderKey,
+					block_scope: "account-policy",
+				}),
+			]);
+
+			// Logging out the whole provider clears all remaining blocks for that provider's rows.
+			await storage.credentials.remove(agyProvider);
+			expect(readCredentialBlockRows(dbPath)).toEqual([]);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("clears in-memory account-policy blocks on re-login when a broker store returns redacted OAuth credentials", async () => {
+		const agyProvider = "antigravity-cli";
+		const tosError = new Error(
+			"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+		);
+		let rows: StoredAuthCredential[] = [
+			{
+				id: 15,
+				provider: agyProvider,
+				credential: { ...oauthCredential("1"), refresh: REMOTE_REFRESH_SENTINEL },
+				disabledCause: null,
+			},
+			{
+				id: 17,
+				provider: agyProvider,
+				credential: { ...oauthCredential("2"), refresh: REMOTE_REFRESH_SENTINEL },
+				disabledCause: null,
+			},
+		];
+		const brokerLikeStore: AuthCredentialStore = {
+			listAuthCredentials: (provider?: string) => (provider ? rows.filter(r => r.provider === provider) : [...rows]),
+			replaceAuthCredentials: async (_provider, credentials) => {
+				rows = credentials.map((credential, index) => ({
+					id: index + 1,
+					provider: agyProvider,
+					credential:
+						credential.type === "oauth" ? { ...credential, refresh: REMOTE_REFRESH_SENTINEL } : credential,
+					disabledCause: null,
+				}));
+				return [...rows];
+			},
+			upsertAuthCredential: async (_provider, credential: AuthCredential) => {
+				const redacted: AuthCredential =
+					credential.type === "oauth" ? { ...credential, refresh: REMOTE_REFRESH_SENTINEL } : credential;
+				const idx = rows.findIndex(
+					row =>
+						row.credential.type === "oauth" &&
+						credential.type === "oauth" &&
+						row.credential.email === credential.email,
+				);
+				if (idx >= 0) {
+					rows[idx] = { ...rows[idx]!, credential: redacted };
+				} else {
+					rows.push({ id: 18, provider: agyProvider, credential: redacted, disabledCause: null });
+				}
+				return [...rows];
+			},
+			updateAuthCredential: () => {},
+			deleteAuthCredential: async () => false,
+			deleteAuthCredentials: async () => {},
+			tryDisableAuthCredentialIfMatches: () => false,
+			getCache: () => null,
+			setCache: () => {},
+			cleanExpiredCache: () => {},
+			close: () => {},
+		};
+		const storage = new AuthStorage(brokerLikeStore);
+		await storage.credentials.reload();
+		try {
+			// Block both accounts in memory with account-policy (simulating TOS failures on a broker client).
+			const firstRotation = await storage.limits.rotate(agyProvider, "s1", {
+				credentialId: 15,
+				error: tosError,
+				waitForSibling: false,
+			});
+			expect(firstRotation.switched).toBe(true);
+			const secondRotation = await storage.limits.rotate(agyProvider, "s1", {
+				credentialId: 17,
+				error: tosError,
+				waitForSibling: false,
+			});
+			expect(secondRotation.switched).toBe(false);
+
+			// Re-login account 1 with its real refresh token; the broker returns REMOTE_REFRESH_SENTINEL.
+			await storage.credentials.upsert(agyProvider, {
+				...oauthCredential("1"),
+				access: "relogged-broker-access-1",
+				refresh: "real-unredacted-refresh-1",
+				authorizedAt: Date.now(),
+			});
+
+			// Account 1's in-memory account-policy block is cleared immediately; sibling account 2 remains blocked.
+			const selected = await storage.keys.get(agyProvider, "s2", { modelId: "claude-opus-5-5" });
+			expect(selected).toBeDefined();
+			expect(JSON.parse(selected!)).toMatchObject({ token: "relogged-broker-access-1" });
+			const rotateAway = await storage.limits.rotate(agyProvider, "s2", {
+				credentialId: 15,
+				error: tosError,
+				waitForSibling: false,
+			});
+			expect(rotateAway.switched).toBe(false);
+		} finally {
+			storage.close();
+		}
+	});
 });

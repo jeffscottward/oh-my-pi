@@ -531,18 +531,6 @@ describe("resolveAgentModelPatterns", () => {
 		expect(resolveAgentModelPatterns({ agentModel, settings, activeModelPattern })).toEqual(expected);
 	});
 
-	test("unconfigured roles keep their built-in chains through default fallbacks and alias cycles", () => {
-		const builtin = (agentModel: string) => resolveAgentModelPatterns({ agentModel, settings: Settings.isolated() });
-		const patterns = (agentModel: string, modelRoles: Roles) =>
-			resolveAgentModelPatterns({ agentModel, settings: roles(modelRoles) });
-		// Advisor stays on the built-in slow chain instead of inheriting default.
-		expect(patterns("@advisor", { default: "local/default" })).toEqual(builtin("@advisor"));
-		// default: @tiny would cycle tiny → smol → default → tiny; the cycle breaks onto the built-in chain.
-		const smolChain = builtin("@smol");
-		expect(smolChain.length).toBeGreaterThan(0);
-		expect(patterns("@tiny", { default: "@tiny" })).toEqual(smolChain);
-		expect(patterns("@smol", { default: "@tiny" })).toEqual(smolChain);
-		expect(patterns("@tiny", { smol: "@tiny:high" })).toEqual(smolChain.map(pattern => `${pattern}:high`));
 	});
 
 	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {

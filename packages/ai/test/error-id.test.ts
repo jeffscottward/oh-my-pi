@@ -319,6 +319,48 @@ describe("error-id classification", () => {
 		}
 	});
 
+	it("classifies Antigravity CLI Terms of Service account-disabled copy as account policy, scoped to antigravity-cli", () => {
+		const exactWithMark =
+			"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+		const exactBare =
+			"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+
+		for (const errorMessage of [exactWithMark, exactBare]) {
+			const denial = message({
+				api: "antigravity-acp",
+				provider: "antigravity-cli",
+				model: "gemini-4-neon",
+				errorMessage,
+			});
+			const id = AIError.classifyMessage(denial);
+			expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(true);
+			expect(AIError.is(id, AIError.Flag.ContentBlocked)).toBe(false);
+			expect(AIError.retriable(id)).toBe(false);
+			expect(AIError.isAccountPolicyError(new Error(errorMessage), "antigravity-acp")).toBe(true);
+			expect(AIError.isAccountPolicyError(new Error(errorMessage), undefined, "antigravity-cli")).toBe(true);
+		}
+
+		// Other providers and unscoped errors must never match.
+		const otherProvider = message({
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5-5",
+			errorMessage: exactWithMark,
+		});
+		expect(AIError.is(AIError.classifyMessage(otherProvider), AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.isAccountPolicyError(new Error(exactWithMark))).toBe(false);
+		expect(AIError.isAccountPolicyError(new Error(exactWithMark), "anthropic-messages", "anthropic")).toBe(false);
+
+		// Partial or unrelated copy on antigravity-cli must not match.
+		const partial = message({
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			model: "gemini-4-neon",
+			errorMessage: "⚠ This service has been disabled temporarily.",
+		});
+		expect(AIError.is(AIError.classifyMessage(partial), AIError.Flag.AccountPolicy)).toBe(false);
+	});
+
 	it("gates stale Responses replay errors by API", () => {
 		const text = "Item with id 'resp_123' not found";
 		const anthropicId = AIError.classify(new Error(text), "anthropic-messages");

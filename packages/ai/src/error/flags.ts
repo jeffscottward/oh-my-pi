@@ -273,6 +273,19 @@ export function isAnthropicAccountPolicyText(text: string, provider?: string, st
 	return ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(text);
 }
 
+const ANTIGRAVITY_CLI_TOS_DISABLED_PATTERN =
+	/(?:⚠\uFE0F?[^\S\n]*)?This service has been disabled in this account for violation of Terms of Service\. Please submit an appeal to continue using this product\./;
+
+/**
+ * Whether an error or final notice message is Antigravity CLI's exact
+ * Terms-of-Service account-disabled text. Scoped to `antigravity-cli` (or
+ * the `antigravity-acp` wire API) so prose quoting the string on other
+ * providers never sets {@link Flag.AccountPolicy}.
+ */
+export function isAntigravityCliAccountPolicyText(text: string, provider?: string, api?: Api): boolean {
+	if (provider !== undefined ? provider !== "antigravity-cli" : api !== "antigravity-acp") return false;
+	return ANTIGRAVITY_CLI_TOS_DISABLED_PATTERN.test(text);
+}
 const IMMUTABLE_LATEST_THINKING_PATTERN =
 	/messages\.\d+\.content\.\d+.*\b(?:thinking|redacted_thinking)\b.*\blatest assistant message cannot be modified\b/is;
 
@@ -728,6 +741,7 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
+			isAntigravityCliAccountPolicyText(errorMessage, provider, api) ||
 			PLAN_REQUIRED_PATTERN.test(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
@@ -822,7 +836,7 @@ function classifyText(
 	return fallbackStatus ?? 0;
 }
 
-export function classify(error: unknown, api?: Api): number {
+export function classify(error: unknown, api?: Api, provider?: string): number {
 	let kinds = 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
@@ -926,7 +940,13 @@ export function classify(error: unknown, api?: Api): number {
 		}
 
 		const linkStatus = status(link);
-		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
+		const textId = classifyText(
+			linkMessage,
+			linkStatus ?? governingTerminalStatus,
+			causeTokenEvidence,
+			api,
+			provider,
+		);
 		kinds |= textId & KIND_MASK;
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 		if (governingStatus === undefined) governingStatus = linkStatus;
@@ -948,8 +968,8 @@ export function isUsageLimit(error: unknown, api?: Api): boolean {
 }
 
 /** Whether an upstream rejection is an account-scoped policy denial worth retrying with a sibling credential. */
-export function isAccountPolicyError(error: unknown, api?: Api): boolean {
-	return is(classify(error, api), Flag.AccountPolicy);
+export function isAccountPolicyError(error: unknown, api?: Api, provider?: string): boolean {
+	return is(classify(error, api, provider), Flag.AccountPolicy);
 }
 
 /**

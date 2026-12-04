@@ -660,7 +660,8 @@ function isRetryableUpstreamError(
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
-	if (AIError.isAuthRetryableError(error)) return true;
+	if (AIError.isAuthRetryableError(error) || AIError.isAccountPolicyError(error, model.api, model.provider))
+		return true;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
@@ -699,7 +700,9 @@ function createAssistantAuthError(message: AssistantMessage): Error {
 
 function contextualizeAuthRetryError(model: Model<Api>, error: unknown): unknown {
 	if (!error || typeof error !== "object" || AIError.isAccountPolicyError(error)) return error;
-	const kinds = AIError.modelEntitlementDenialKinds(error, model.provider, model.id);
+	const kinds =
+		AIError.modelEntitlementDenialKinds(error, model.provider, model.id) ||
+		(AIError.isAccountPolicyError(error, model.api, model.provider) ? AIError.Flag.AccountPolicy : 0);
 	return kinds === 0 ? error : AIError.attach(error, AIError.create(kinds));
 }
 
