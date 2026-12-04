@@ -3,7 +3,15 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import {
+	type AuthCredential,
+	type AuthCredentialStore,
+	AuthStorage,
+	type OAuthCredential,
+	REMOTE_REFRESH_SENTINEL,
+	SqliteAuthCredentialStore,
+	type StoredAuthCredential,
+} from "@oh-my-pi/pi-ai";
 import { removeWithRetries } from "../../utils/src/temp";
 
 const PROVIDER = "anthropic";
@@ -1013,6 +1021,102 @@ describe("AuthStorage credential block persistence", () => {
 			// Logging out the whole provider clears all remaining blocks for that provider's rows.
 			await storage.credentials.remove(agyProvider);
 			expect(readCredentialBlockRows(dbPath)).toEqual([]);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("clears in-memory account-policy blocks on re-login when a broker store returns redacted OAuth credentials", async () => {
+		const agyProvider = "antigravity-cli";
+		const tosError = new Error(
+			"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+		);
+		let rows: StoredAuthCredential[] = [
+			{
+				id: 15,
+				provider: agyProvider,
+				credential: { ...oauthCredential("1"), refresh: REMOTE_REFRESH_SENTINEL },
+				disabledCause: null,
+			},
+			{
+				id: 17,
+				provider: agyProvider,
+				credential: { ...oauthCredential("2"), refresh: REMOTE_REFRESH_SENTINEL },
+				disabledCause: null,
+			},
+		];
+		const brokerLikeStore: AuthCredentialStore = {
+			listAuthCredentials: (provider?: string) => (provider ? rows.filter(r => r.provider === provider) : [...rows]),
+			replaceAuthCredentials: async (_provider, credentials) => {
+				rows = credentials.map((credential, index) => ({
+					id: index + 1,
+					provider: agyProvider,
+					credential:
+						credential.type === "oauth" ? { ...credential, refresh: REMOTE_REFRESH_SENTINEL } : credential,
+					disabledCause: null,
+				}));
+				return [...rows];
+			},
+			upsertAuthCredential: async (_provider, credential: AuthCredential) => {
+				const redacted: AuthCredential =
+					credential.type === "oauth" ? { ...credential, refresh: REMOTE_REFRESH_SENTINEL } : credential;
+				const idx = rows.findIndex(
+					row =>
+						row.credential.type === "oauth" &&
+						credential.type === "oauth" &&
+						row.credential.email === credential.email,
+				);
+				if (idx >= 0) {
+					rows[idx] = { ...rows[idx]!, credential: redacted };
+				} else {
+					rows.push({ id: 18, provider: agyProvider, credential: redacted, disabledCause: null });
+				}
+				return [...rows];
+			},
+			updateAuthCredential: () => {},
+			deleteAuthCredential: async () => false,
+			deleteAuthCredentials: async () => {},
+			tryDisableAuthCredentialIfMatches: () => false,
+			getCache: () => null,
+			setCache: () => {},
+			cleanExpiredCache: () => {},
+			close: () => {},
+		};
+		const storage = new AuthStorage(brokerLikeStore);
+		await storage.credentials.reload();
+		try {
+			// Block both accounts in memory with account-policy (simulating TOS failures on a broker client).
+			const firstRotation = await storage.limits.rotate(agyProvider, "s1", {
+				credentialId: 15,
+				error: tosError,
+				waitForSibling: false,
+			});
+			expect(firstRotation.switched).toBe(true);
+			const secondRotation = await storage.limits.rotate(agyProvider, "s1", {
+				credentialId: 17,
+				error: tosError,
+				waitForSibling: false,
+			});
+			expect(secondRotation.switched).toBe(false);
+
+			// Re-login account 1 with its real refresh token; the broker returns REMOTE_REFRESH_SENTINEL.
+			await storage.credentials.upsert(agyProvider, {
+				...oauthCredential("1"),
+				access: "relogged-broker-access-1",
+				refresh: "real-unredacted-refresh-1",
+				authorizedAt: Date.now(),
+			});
+
+			// Account 1's in-memory account-policy block is cleared immediately; sibling account 2 remains blocked.
+			const selected = await storage.keys.get(agyProvider, "s2", { modelId: "claude-opus-5-5" });
+			expect(selected).toBeDefined();
+			expect(JSON.parse(selected!)).toMatchObject({ token: "relogged-broker-access-1" });
+			const rotateAway = await storage.limits.rotate(agyProvider, "s2", {
+				credentialId: 15,
+				error: tosError,
+				waitForSibling: false,
+			});
+			expect(rotateAway.switched).toBe(false);
 		} finally {
 			storage.close();
 		}

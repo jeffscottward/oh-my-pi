@@ -166,7 +166,7 @@ export class CredentialPool implements CredentialsApi {
 		const previousIds = this.entries(provider).map(entry => entry.id);
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
 		const stored = await this.#store.upsertAuthCredential(provider, credential);
-		this.#clearBlocksAfterUpsert(previousIds, stored, credential);
+		this.#clearBlocksAfterUpsert(provider, previousIds, stored, credential);
 		this.replace(
 			provider,
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
@@ -175,6 +175,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	#clearBlocksAfterUpsert(
+		provider: string,
 		previousIds: readonly number[],
 		stored: readonly StoredAuthCredential[],
 		incoming: AuthCredential,
@@ -185,13 +186,20 @@ export class CredentialPool implements CredentialsApi {
 		for (const id of previousIds) {
 			if (!nextIds.has(id)) clear(id, "all");
 		}
+		const incomingIdentity = resolveCredentialIdentityKey(provider, incoming);
+		const redactedIncoming = redactCredentialForWire(incoming);
 		for (const entry of stored) {
-			if (authCredentialEquals(entry.credential, incoming)) clear(entry.id, "policy");
+			const matchesIncoming =
+				authCredentialEquals(entry.credential, incoming) ||
+				authCredentialEquals(entry.credential, redactedIncoming) ||
+				(incomingIdentity !== null &&
+					resolveCredentialIdentityKey(provider, entry.credential) === incomingIdentity);
+			if (matchesIncoming) clear(entry.id, "policy");
 		}
 	}
+
 	/**
 	 * Close the underlying credential store.
-	 *
 	 * After calling this, the instance must not be reused.
 	 */
 	close(): void {
@@ -694,7 +702,7 @@ export class CredentialPool implements CredentialsApi {
 			provider,
 			stored.map(entry => entry.credential),
 		);
-		this.#clearBlocksAfterUpsert(previousIds, stored, credential);
+		this.#clearBlocksAfterUpsert(provider, previousIds, stored, credential);
 		this.replace(
 			provider,
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
@@ -863,7 +871,7 @@ export class CredentialPool implements CredentialsApi {
 	async upsert(provider: string, credential: AuthCredential): Promise<AuthCredentialSnapshotEntry[]> {
 		const previousIds = this.entries(provider).map(entry => entry.id);
 		const stored = await this.#store.upsertAuthCredential(provider, credential);
-		this.#clearBlocksAfterUpsert(previousIds, stored, credential);
+		this.#clearBlocksAfterUpsert(provider, previousIds, stored, credential);
 		this.replace(
 			provider,
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
