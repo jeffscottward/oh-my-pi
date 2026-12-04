@@ -16,6 +16,8 @@ import {
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
+import { attach, create, Flag, isAntigravityCliAccountPolicyText } from "../../error/flags";
+import { ProviderResponseError } from "../../error/provider";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -783,6 +785,11 @@ export class AgyHost implements ProviderSessionState {
 			this.#rateLimited(exhausted);
 			return;
 		}
+		const policyDenied = accountPolicyNotice(RETRY_NOTICE, text);
+		if (policyDenied) {
+			this.#policyDenied(policyDenied);
+			return;
+		}
 		const lineStart = text.lastIndexOf("\n") + 1;
 		const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
 		const visible = text.slice(0, Math.min(retryStart, TRAILING_WARNING.exec(text)?.index ?? text.length));
@@ -806,6 +813,11 @@ export class AgyHost implements ProviderSessionState {
 		this.#cancelTurn().then(fail, fail);
 	}
 
+	#policyDenied(detail: string): void {
+		const error = accountPolicyError(detail);
+		const fail = () => this.#fail(error);
+		this.#cancelTurn().then(fail, fail);
+	}
 	#turnEnded(turn: Turn, response: PromptResponse): void {
 		if (this.#turn !== turn || turn.cancelling) return;
 		this.#turn = undefined;
@@ -822,6 +834,11 @@ export class AgyHost implements ProviderSessionState {
 		const exhausted = this.#held && quotaNotice(FINAL_NOTICE, this.#held.text);
 		if (exhausted) {
 			this.#fail(rateLimitError(exhausted));
+			return;
+		}
+		const policyDenied = this.#held && accountPolicyNotice(FINAL_NOTICE, this.#held.text);
+		if (policyDenied) {
+			this.#fail(accountPolicyError(policyDenied));
 			return;
 		}
 		this.#releaseHeld(writer);
@@ -1012,6 +1029,19 @@ function rateLimitError(detail: string): ProviderHttpError {
 	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
 }
 
+/**
+ * The exact Antigravity CLI Terms-of-Service account-disabled notice matched by
+ * `notice` (e.g. FINAL_NOTICE "⚠ This service has been disabled in this account…").
+ */
+function accountPolicyNotice(notice: RegExp, text: string): string | undefined {
+	const detail = notice.exec(text)?.[1]?.trim();
+	return detail && isAntigravityCliAccountPolicyText(detail, "antigravity-cli") ? text.trim() : undefined;
+}
+
+/** Account-policy error that lets omp rotate away from a TOS-disabled agy account. */
+function accountPolicyError(detail: string): ProviderResponseError {
+	return attach(new ProviderResponseError(detail, { kind: "runtime" }), create(Flag.AccountPolicy));
+}
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */
 function mayBecomeRetryNotice(line: string): boolean {
 	const rest = line.replace(NOTICE_MARK, "");

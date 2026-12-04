@@ -1,12 +1,24 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
-import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import {
+	AuthStorage,
+	registerCustomApi,
+	resolveApiKeyOnce,
+	seedApiKeyResolver,
+	SqliteAuthCredentialStore,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai";
 import { OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { classify } from "@oh-my-pi/pi-ai/error/flags";
+import { classify, Flag, is } from "@oh-my-pi/pi-ai/error/flags";
+import { AgyHost, type AgyTransport } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-
+import { removeWithRetries } from "../../utils/src/temp";
 const SOURCE_ID = "stream-auth-retry-test";
 const API = "stream-auth-retry-test" as Api;
 
@@ -1043,5 +1055,162 @@ describe("streamSimple resolver auth retry", () => {
 
 		expect((caught as Error).message).toMatch(/No API key for provider/);
 		expect(attempts).toBe(0);
+	});
+
+	it("rotates away from an antigravity-cli account on the exact final TOS service-disabled string", async () => {
+		const tosText =
+			"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-agy-tos-retry-"));
+		const dbPath = path.join(tempDir, "agent.db");
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		await store.saveOAuth("antigravity-cli", {
+			access: "agy-tos-account-1",
+			refresh: "refresh-1",
+			expires: Date.now() + 3_600_000,
+			email: "tos-account@example.com",
+		});
+		await store.saveOAuth("antigravity-cli", {
+			access: "agy-healthy-account-2",
+			refresh: "refresh-2",
+			expires: Date.now() + 3_600_000,
+			email: "healthy-account@example.com",
+		});
+		const storage = new AuthStorage(store);
+		await storage.credentials.reload();
+		try {
+			const agyModel = { ...model(), provider: "antigravity-cli", id: "gemini-4-neon" };
+			const attemptedTokens: string[] = [];
+			const resolveContexts: ApiKeyResolveContext[] = [];
+
+			registerCustomApi(
+				API,
+				(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+					const parsedKey: unknown = typeof options?.apiKey === "string" ? JSON.parse(options.apiKey) : undefined;
+					const token =
+						parsedKey &&
+						typeof parsedKey === "object" &&
+						"token" in parsedKey &&
+						typeof parsedKey.token === "string"
+							? parsedKey.token
+							: "";
+					attemptedTokens.push(token);
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						if (token === "agy-tos-account-1") {
+							const errMsg: AssistantMessage = {
+								...assistantError(tosText),
+								provider: agyModel.provider,
+								model: agyModel.id,
+							};
+							stream.push({ type: "error", reason: "error", error: errMsg });
+							return;
+						}
+						ok(stream);
+					});
+					return stream;
+				},
+				SOURCE_ID,
+			);
+
+			const sessionId = "agy-tos-rotation-session";
+			const stream = streamSimple(agyModel, context, {
+				sessionId,
+				apiKey: async ctx => {
+					resolveContexts.push(ctx);
+					if (ctx.error) {
+						const rotated = await storage.limits.rotate("antigravity-cli", sessionId, {
+							error: ctx.error,
+							apiKey: ctx.previousKey,
+							modelId: agyModel.id,
+						});
+						if (!rotated.switched) return undefined;
+					}
+					return storage.keys.get("antigravity-cli", sessionId, { modelId: agyModel.id });
+				},
+			});
+			const result = await stream.result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(attemptedTokens).toEqual(["agy-tos-account-1", "agy-healthy-account-2"]);
+			// AccountPolicy errors skip refresh-same and rotate directly (lastChance: true).
+			expect(resolveContexts).toHaveLength(2);
+			expect(resolveContexts[1]?.lastChance).toBe(true);
+			// The TOS-disabled account is recorded under the account-policy block scope.
+			const rows = store.listAuthCredentials("antigravity-cli");
+			const firstAccount = rows.find(
+				row => row.credential.type === "oauth" && row.credential.access === "agy-tos-account-1",
+			);
+			expect(firstAccount).toBeDefined();
+			expect(store.getCredentialBlock(firstAccount!.id, "antigravity-cli:oauth", "account-policy")).toBeGreaterThan(
+				Date.now(),
+			);
+		} finally {
+			storage.close();
+			await removeWithRetries(tempDir);
+		}
+	});
+
+	it("fails AgyHost step with Flag.AccountPolicy when agy ends a turn on the final TOS warning line", async () => {
+		const tosPart1 = "⚠ This service has been disabled in this account for violation of Terms of Service.";
+		const tosPart2 = " Please submit an appeal to continue using this product.";
+		const agyModel = {
+			id: "gemini-4-neon",
+			name: "Gemini 4 Neon",
+			api: "antigravity-acp" as Api,
+			provider: "antigravity-cli",
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		} as Model<"antigravity-acp">;
+		const host = new AgyHost("/tmp/unused-agy-dir", {
+			startTransport: async options => {
+				const exited = Promise.withResolvers<number>();
+				const controller = new AbortController();
+				const transport: AgyTransport = {
+					exited: exited.promise,
+					close: () => {
+						controller.abort();
+						exited.resolve(0);
+					},
+					connection: {
+						signal: controller.signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: "01a239a1-0000-4000-8000-000000000001" }),
+						loadSession: async () => ({}),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {},
+						prompt: async () => {
+							options.onUpdate({
+								sessionId: "01a239a1-0000-4000-8000-000000000001",
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: tosPart1 } },
+							});
+							options.onUpdate({
+								sessionId: "01a239a1-0000-4000-8000-000000000001",
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: tosPart2 } },
+							});
+							return { stopReason: "end_turn" };
+						},
+					},
+				};
+				return transport;
+			},
+		});
+		try {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(agyModel, stream);
+			let caught: unknown;
+			try {
+				await host.step(agyModel, context, {}, writer);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(Error);
+			expect((caught as Error).message).toBe(`${tosPart1}${tosPart2}`);
+			expect(is(classify(caught), Flag.AccountPolicy)).toBe(true);
+			// The withheld TOS warning must never leak into emitted assistant text.
+			expect(writer.output.content).toEqual([]);
+		} finally {
+			await host.dispose();
+		}
 	});
 });

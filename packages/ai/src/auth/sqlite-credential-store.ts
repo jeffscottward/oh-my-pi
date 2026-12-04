@@ -21,6 +21,7 @@ import {
 	openSqliteDatabase,
 	readSalvageableRows,
 } from "@oh-my-pi/pi-utils";
+import { isPolicyOrAuthBlockScope, MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX, PROTECTED_BLOCK_SCOPES } from "./blocks";
 import {
 	CredentialCipher,
 	credentialVaultAvailable,
@@ -489,9 +490,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#listCredentialBlocksStmt: Statement;
 	#upsertCredentialBlockStmt: Statement;
 	#deleteCredentialBlocksStmt: Statement;
+	#deletePolicyCredentialBlocksStmt: Statement;
 	#deleteCredentialBlockStmt: Statement;
 	#deleteExpiredCredentialBlocksStmt: Statement;
-	/** Wall-clock time of the last expired-block sweep; throttles read-path sweeps. */
 	#lastCredentialBlockSweepMs = Number.NEGATIVE_INFINITY;
 	#acquireCredentialRefreshLeaseStmt: Statement;
 	#getCredentialRefreshLeaseStmt: Statement;
@@ -583,6 +584,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				updated_at = excluded.updated_at`,
 			);
 			this.#deleteCredentialBlocksStmt = prepare("DELETE FROM auth_credential_blocks WHERE credential_id = ?");
+			this.#deletePolicyCredentialBlocksStmt = prepare(
+				`DELETE FROM auth_credential_blocks WHERE credential_id = ? AND (block_scope IN (${PROTECTED_BLOCK_SCOPES.map(() => "?").join(", ")}) OR block_scope LIKE ?)`,
+			);
 			this.#deleteCredentialBlockStmt = prepare(
 				"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?",
 			);
@@ -1714,6 +1718,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				if (match) {
 					matchedExistingIds.add(match.id);
 					this.#updateRow(match.id, serialized);
+					this.#clearPolicyCredentialBlocksForId(match.id);
 					result.push({ id: match.id, provider: providerName, credential, disabledCause: null });
 				} else {
 					const id = this.#insertRow(providerName, serialized);
@@ -1726,9 +1731,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			for (const row of existing) {
 				if (!matchedExistingIds.has(row.id)) {
 					this.#deleteStmt.run("replaced by newer credential", row.id);
+					this.#clearCredentialBlocksForId(row.id);
 				}
 			}
-
 			return result;
 		});
 
@@ -1752,6 +1757,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				for (const row of existing) {
 					if (row.credential && row.credential.type === "api_key") {
 						this.#deleteStmt.run("replaced by oauth login", row.id);
+						this.#clearCredentialBlocksForId(row.id);
 					}
 				}
 			}
@@ -1762,9 +1768,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				if (targetId === null) {
 					targetId = row.id;
 					this.#updateRow(row.id, serialized);
+					this.#clearPolicyCredentialBlocksForId(row.id);
 					continue;
 				}
 				this.#deleteStmt.run("replaced by newer credential", row.id);
+				this.#clearCredentialBlocksForId(row.id);
 			}
 
 			if (targetId === null) this.#insertRow(providerName, serialized);
@@ -1902,8 +1910,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		try {
-			const result = this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id);
-			return result.changes > 0;
+			const remove = this.#db.transaction((credentialId: number, cause: string): boolean => {
+				const result = this.#deleteStmt.run(cause, credentialId);
+				if (result.changes > 0) this.#clearCredentialBlocksForId(credentialId);
+				return result.changes > 0;
+			});
+			return remove.immediate(id, normalizeDisabledCause(disabledCause));
 		} catch {
 			// Ignore delete failures
 			return false;
@@ -1927,13 +1939,20 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				const row = this.#credentialState(id);
 				if (!row || row.disabled_cause !== null || row.data !== expectedData) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
-				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
+				const disabled = this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
+				if (disabled) this.#clearCredentialBlocksForId(id);
+				return disabled;
 			})
 			.immediate();
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
-			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+			const removeProvider = this.#db.transaction((providerName: string, cause: string): void => {
+				const activeIds = this.#activeRows(providerName).map(row => row.id);
+				this.#deleteByProviderStmt.run(cause, providerName);
+				for (const id of activeIds) this.#clearCredentialBlocksForId(id);
+			});
+			removeProvider.immediate(provider, normalizeDisabledCause(disabledCause));
 		} catch {
 			// Ignore delete failures
 		}
@@ -2060,9 +2079,29 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	deleteCredentialBlocks(credentialId: number): void {
+		this.#clearCredentialBlocksForId(credentialId);
+	}
+
+	#clearCredentialBlocksForId(credentialId: number): void {
 		this.#deleteCredentialBlocksStmt.run(credentialId);
 		for (const key of this.#credentialBlockReconcileAfter.keys()) {
 			if (key.startsWith(`${credentialId}\0`)) this.#credentialBlockReconcileAfter.delete(key);
+		}
+	}
+
+	#clearPolicyCredentialBlocksForId(credentialId: number): void {
+		this.#deletePolicyCredentialBlocksStmt.run(
+			credentialId,
+			...PROTECTED_BLOCK_SCOPES,
+			`${MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX}%`,
+		);
+		const prefix = `${credentialId}\0`;
+		for (const key of this.#credentialBlockReconcileAfter.keys()) {
+			if (!key.startsWith(prefix)) continue;
+			const scopeSeparator = key.indexOf("\0", prefix.length);
+			if (scopeSeparator >= 0 && isPolicyOrAuthBlockScope(key.slice(scopeSeparator + 1))) {
+				this.#credentialBlockReconcileAfter.delete(key);
+			}
 		}
 	}
 
