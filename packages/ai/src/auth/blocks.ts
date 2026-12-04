@@ -37,14 +37,25 @@ export const OAUTH_REFRESH_FAILURE_BLOCK_SCOPE = "oauth-refresh-failure";
 export const ACCOUNT_POLICY_BLOCK_SCOPE = "account-policy";
 /** An organization refused OAuth for this login; even last-resort routing must skip it. */
 export const OAUTH_ORG_POLICY_BLOCK_SCOPE = "oauth-org-policy";
-const PROTECTED_BLOCK_SCOPES = [
+export const PROTECTED_BLOCK_SCOPES = [
 	AUTH_BLOCK_SCOPE,
 	OAUTH_REFRESH_FAILURE_BLOCK_SCOPE,
 	ACCOUNT_POLICY_BLOCK_SCOPE,
 	OAUTH_ORG_POLICY_BLOCK_SCOPE,
 ] as const;
 
-const MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX = "model-policy:";
+export const MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX = "model-policy:";
+
+/** Whether a block scope represents auth or account/model policy state cleared on manual re-login. */
+export function isPolicyOrAuthBlockScope(blockScope: string): boolean {
+	return (
+		blockScope === AUTH_BLOCK_SCOPE ||
+		blockScope === OAUTH_REFRESH_FAILURE_BLOCK_SCOPE ||
+		blockScope === ACCOUNT_POLICY_BLOCK_SCOPE ||
+		blockScope === OAUTH_ORG_POLICY_BLOCK_SCOPE ||
+		blockScope.startsWith(MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX)
+	);
+}
 
 /**
  * Scope key for one model-specific account-policy block, shared by selectors
@@ -539,7 +550,6 @@ export class CredentialBlocks implements BlocksApi {
 				credentialId,
 			});
 		}
-
 		const providerKey = providerTypeKey(provider, "oauth");
 		const scopedPrefix = `${providerKey}\0`;
 		for (const key of this.#credentialBackoff.keys()) {
@@ -547,6 +557,22 @@ export class CredentialBlocks implements BlocksApi {
 		}
 	}
 
+	/**
+	 * Drop cached in-memory blocks for one credential after logout/disable
+	 * (`"all"`) or manual re-login (`"policy"`), keeping sibling credentials and
+	 * unrelated quota blocks intact.
+	 */
+	clearInMemory(credentialId: number, mode: "all" | "policy"): void {
+		for (const key of Array.from(this.#credentialBackoff.keys())) {
+			if (mode === "policy") {
+				const separator = key.indexOf("\0");
+				if (separator < 0) continue;
+				const scope = key.slice(separator + 1);
+				if (!isPolicyOrAuthBlockScope(scope)) continue;
+			}
+			this.#deleteCredentialBackoff(key, credentialId);
+		}
+	}
 	/** Clear exactly one block scope, preserving unrelated account and model blocks. */
 	clearScope(provider: string, credentialId: number, providerKey: string, blockScope: string | undefined): boolean {
 		// A damaged store neither holds nor reads persisted rows; memory is the whole block.

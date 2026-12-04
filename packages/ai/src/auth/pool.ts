@@ -96,8 +96,9 @@ export interface CredentialPoolOptions {
 	blockHealth: BlockStoreHealth;
 	/** Called whenever a provider's credential set changed locally. */
 	onReset: (provider: string) => void;
+	/** Clears cached in-memory blocks for one credential after logout/disable or re-login. */
+	onClearInMemoryBlocks?: (credentialId: number, mode: "all" | "policy") => void;
 }
-
 /** In-memory credential snapshot over an AuthCredentialStore: CRUD, change detection, events. */
 export class CredentialPool implements CredentialsApi {
 	/** Provider -> credentials cache, populated from store on reload(), minus paused providers. */
@@ -162,8 +163,10 @@ export class CredentialPool implements CredentialsApi {
 
 	/** Persist a login-entered API key. */
 	async storeLoginApiKey(provider: string, key: string): Promise<void> {
+		const previousIds = this.entries(provider).map(entry => entry.id);
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
 		const stored = await this.#store.upsertAuthCredential(provider, credential);
+		this.#clearBlocksAfterUpsert(previousIds, stored, credential);
 		this.replace(
 			provider,
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
@@ -171,6 +174,21 @@ export class CredentialPool implements CredentialsApi {
 		this.reset(provider);
 	}
 
+	#clearBlocksAfterUpsert(
+		previousIds: readonly number[],
+		stored: readonly StoredAuthCredential[],
+		incoming: AuthCredential,
+	): void {
+		const clear = this.#options.onClearInMemoryBlocks;
+		if (!clear) return;
+		const nextIds = new Set(stored.map(entry => entry.id));
+		for (const id of previousIds) {
+			if (!nextIds.has(id)) clear(id, "all");
+		}
+		for (const entry of stored) {
+			if (authCredentialEquals(entry.credential, incoming)) clear(entry.id, "policy");
+		}
+	}
 	/**
 	 * Close the underlying credential store.
 	 *
@@ -475,6 +493,7 @@ export class CredentialPool implements CredentialsApi {
 		if (removed.length > 0) {
 			for (const entry of removed) {
 				await this.#store.deleteAuthCredential(entry.id, "deduplicated duplicate credential");
+				this.#options.onClearInMemoryBlocks?.(entry.id, "all");
 			}
 			this.#store.acknowledgeLocalChanges?.();
 			this.reset(provider);
@@ -507,6 +526,7 @@ export class CredentialPool implements CredentialsApi {
 		if (!serialized) return false;
 		const disabled = this.#store.tryDisableAuthCredentialIfMatches(target.id, serialized.data, disabledCause);
 		if (!disabled) return false;
+		this.#options.onClearInMemoryBlocks?.(target.id, "all");
 		const updated = entries.filter((_value, idx) => idx !== index);
 		this.replace(provider, updated);
 		this.reset(provider);
@@ -617,10 +637,15 @@ export class CredentialPool implements CredentialsApi {
 	 * Set credential for a provider.
 	 */
 	async set(provider: string, credential: AuthCredentialEntry): Promise<void> {
+		const previousIds = this.entries(provider).map(entry => entry.id);
 		const normalized = Array.isArray(credential) ? credential : [credential];
 		const deduped = this.dedupe(provider, normalized);
 		this.#options.policies.validateFor(provider, deduped);
 		const stored = await this.#store.replaceAuthCredentials(provider, deduped);
+		const nextIds = new Set(stored.map(record => record.id));
+		for (const id of previousIds) {
+			this.#options.onClearInMemoryBlocks?.(id, nextIds.has(id) ? "policy" : "all");
+		}
 		this.replace(
 			provider,
 			stored.map(record => ({
@@ -630,7 +655,6 @@ export class CredentialPool implements CredentialsApi {
 		);
 		this.reset(provider);
 	}
-
 	/**
 	 * List stored credential rows, optionally filtered by provider.
 	 */
@@ -659,6 +683,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<void> {
+		const previousIds = this.entries(provider).map(entry => entry.id);
 		const prospectiveCredentials = this.dedupe(provider, [
 			...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
 			credential,
@@ -669,6 +694,7 @@ export class CredentialPool implements CredentialsApi {
 			provider,
 			stored.map(entry => entry.credential),
 		);
+		this.#clearBlocksAfterUpsert(previousIds, stored, credential);
 		this.replace(
 			provider,
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
@@ -680,7 +706,9 @@ export class CredentialPool implements CredentialsApi {
 	 * Remove credential for a provider.
 	 */
 	async remove(provider: string): Promise<void> {
+		const previousIds = this.entries(provider).map(entry => entry.id);
 		await this.#store.deleteAuthCredentials(provider, "deleted by user");
+		for (const id of previousIds) this.#options.onClearInMemoryBlocks?.(id, "all");
 		this.replace(provider, []);
 		this.reset(provider);
 	}
@@ -695,11 +723,11 @@ export class CredentialPool implements CredentialsApi {
 		const remainingEntries = entries.filter((_entry, entryIndex) => entryIndex !== index);
 		const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
 		if (!deleted) return false;
+		this.#options.onClearInMemoryBlocks?.(credentialId, "all");
 		this.replace(provider, remainingEntries);
 		this.reset(provider);
 		return true;
 	}
-
 	/**
 	 * Check if credentials exist for a provider in storage.
 	 */
@@ -813,6 +841,7 @@ export class CredentialPool implements CredentialsApi {
 			const index = entries.findIndex(entry => entry.id === id);
 			if (index === -1) continue;
 			if (!(await this.#store.deleteAuthCredential(id, disabledCause))) return false;
+			this.#options.onClearInMemoryBlocks?.(id, "all");
 			const next = entries.filter((_value, idx) => idx !== index);
 			this.replace(provider, next);
 			this.reset(provider);
@@ -832,7 +861,9 @@ export class CredentialPool implements CredentialsApi {
 	 * the existing row instead of inserting a duplicate.
 	 */
 	async upsert(provider: string, credential: AuthCredential): Promise<AuthCredentialSnapshotEntry[]> {
+		const previousIds = this.entries(provider).map(entry => entry.id);
 		const stored = await this.#store.upsertAuthCredential(provider, credential);
+		this.#clearBlocksAfterUpsert(previousIds, stored, credential);
 		this.replace(
 			provider,
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
@@ -849,7 +880,6 @@ export class CredentialPool implements CredentialsApi {
 			};
 		});
 	}
-
 	/**
 	 * Find the stored credential id matching a {@link UsageCredential} so the
 	 * refresh override can address the row. Mirrors the matching logic in
