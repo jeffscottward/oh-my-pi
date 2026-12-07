@@ -531,8 +531,6 @@ describe("resolveAgentModelPatterns", () => {
 		expect(resolveAgentModelPatterns({ agentModel, settings, activeModelPattern })).toEqual(expected);
 	});
 
-	});
-
 	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {
 		const settings = Settings.isolated();
 		const patterns = resolveAgentModelPatterns({ agentModel: "@slow", settings });

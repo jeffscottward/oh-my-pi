@@ -3,7 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
-import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import {
+	AuthStorage,
+	registerCustomApi,
+	resolveApiKeyOnce,
+	seedApiKeyResolver,
+	SqliteAuthCredentialStore,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai";
 import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify, Flag, is } from "@oh-my-pi/pi-ai/error/flags";
 import { AgyHost, type AgyTransport } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
@@ -428,7 +435,7 @@ describe("streamSimple resolver auth retry", () => {
 		const storage = new AuthStorage(store);
 		await storage.credentials.reload();
 		try {
-			const agyModel = { ...model(), provider: "antigravity-cli", id: "gemini-4-neon" };
+			const agyModel = { ...model, provider: "antigravity-cli", id: "gemini-4-neon" };
 			const attemptedTokens: string[] = [];
 			const resolveContexts: ApiKeyResolveContext[] = [];
 
@@ -448,14 +455,16 @@ describe("streamSimple resolver auth retry", () => {
 					queueMicrotask(() => {
 						if (token === "agy-tos-account-1") {
 							const errMsg: AssistantMessage = {
-								...assistantError(tosText),
+								...errorMessage(tosText),
 								provider: agyModel.provider,
 								model: agyModel.id,
 							};
 							stream.push({ type: "error", reason: "error", error: errMsg });
 							return;
 						}
-						ok(stream);
+						const message = assistant(["ok"]);
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
 					});
 					return stream;
 				},
