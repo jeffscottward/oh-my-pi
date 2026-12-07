@@ -374,6 +374,19 @@ function initializeDb(db: Database): void {
 			PRIMARY KEY (provider_id, api, endpoint, wire_model_id)
 		)
 	`);
+	db.run(`
+		CREATE TABLE IF NOT EXISTS endpoint_type_detection (
+			provider_id TEXT NOT NULL,
+			base_url TEXT NOT NULL,
+			detection TEXT NOT NULL,
+			PRIMARY KEY (provider_id, base_url)
+		)
+	`);
+	db.run(`CREATE TABLE IF NOT EXISTS local_model_discovery_probe (
+		probe_key TEXT PRIMARY KEY NOT NULL,
+		lease_id TEXT,
+		expires_at INTEGER NOT NULL
+	)`);
 	db.run(`CREATE TABLE IF NOT EXISTS composed_catalog (
 		slot INTEGER PRIMARY KEY CHECK(slot = 1), inputs TEXT NOT NULL, created_at INTEGER NOT NULL,
 		expires_at INTEGER NOT NULL, checksum TEXT NOT NULL, payload BLOB NOT NULL
@@ -641,21 +654,28 @@ export interface ThinkingCapabilityCacheKey {
 	wireModelId: string;
 }
 
+const SELECT_THINKING_CAPABILITY =
+	"SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?";
+
+function selectThinkingCapability(db: Database, key: ThinkingCapabilityCacheKey): string | undefined {
+	return db
+		.query<{ capability: string }, [string, string, string, string]>(SELECT_THINKING_CAPABILITY)
+		.get(key.provider, key.api, key.endpoint, key.wireModelId)?.capability;
+}
+
 /** Read raw thinking-capability metadata through the shared, corruption-recovering cache connection. */
 export function readCachedThinkingCapability(key: ThinkingCapabilityCacheKey, dbPath?: string): string | undefined {
 	try {
-		return withModelCacheDb(
-			dbPath,
-			db =>
-				db
-					.query<{ capability: string }, [string, string, string, string]>(
-						"SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?",
-					)
-					.get(key.provider, key.api, key.endpoint, key.wireModelId)?.capability,
-		);
+		return withModelCacheDb(dbPath, db => selectThinkingCapability(db, key));
 	} catch {
 		return undefined;
 	}
+}
+
+/** Options for {@link writeCachedThinkingCapability}. */
+export interface ThinkingCapabilityWriteOptions {
+	/** Leave the stored row in place when this returns true; checked in the same transaction as the write. */
+	keep?: (stored: string) => boolean;
 }
 
 /** Persist validated thinking-capability JSON; storage failures never interrupt a request. */
@@ -663,16 +683,118 @@ export function writeCachedThinkingCapability(
 	key: ThinkingCapabilityCacheKey,
 	capability: string,
 	dbPath?: string,
+	options: ThinkingCapabilityWriteOptions = {},
 ): void {
+	const { keep } = options;
 	try {
 		withModelCacheDb(dbPath, db => {
-			db.run(
-				"INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)",
-				[key.provider, key.api, key.endpoint, key.wireModelId, capability],
-			);
+			db.transaction(() => {
+				const stored = keep ? selectThinkingCapability(db, key) : undefined;
+				if (stored !== undefined && keep?.(stored)) return;
+				db.run(
+					"INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)",
+					[key.provider, key.api, key.endpoint, key.wireModelId, capability],
+				);
+			}).immediate();
 		});
 	} catch {
 		// Capability persistence is best-effort, like model-cache persistence.
+	}
+}
+
+/**
+ * Reserve an implicit local discovery probe across processes. A live lease
+ * prevents duplicate probes; a completed unreachable probe leaves only its
+ * cooldown. Leases expire even if their owner dies, and an older owner cannot
+ * finish over a newer lease. No database lock is held during the probe.
+ *
+ * The cache is best-effort: undefined means probe without a reservation.
+ */
+export function claimLocalModelDiscoveryProbe(
+	key: string,
+	force: boolean,
+	dbPath?: string,
+): "cooldown" | "running" | ((cooldownMs: number) => void) | undefined {
+	try {
+		return withModelCacheDb(dbPath, db => {
+			const now = Date.now();
+			const active = db.query<{ lease_id: string | null }, [string, number]>(
+				"SELECT lease_id FROM local_model_discovery_probe WHERE probe_key = ? AND expires_at > ?",
+			);
+			if (!force) {
+				const row = active.get(key, now);
+				if (row) return row.lease_id === null ? "cooldown" : "running";
+			}
+
+			const lease = Bun.randomUUIDv7();
+			const claimed = db
+				.query<{ lease_id: string }, [string, string, number, number, number]>(`
+					INSERT INTO local_model_discovery_probe (probe_key, lease_id, expires_at) VALUES (?, ?, ?)
+					ON CONFLICT (probe_key) DO UPDATE SET lease_id = excluded.lease_id, expires_at = excluded.expires_at
+					WHERE ? OR local_model_discovery_probe.expires_at <= ?
+					RETURNING lease_id`)
+				.get(key, lease, now + 5_000, Number(force), now);
+			if (!claimed) return active.get(key, now)?.lease_id === null ? "cooldown" : "running";
+			return (cooldownMs: number) => {
+				try {
+					withModelCacheDb(dbPath, currentDb => {
+						if (cooldownMs > 0) {
+							currentDb.run(
+								"UPDATE local_model_discovery_probe SET lease_id = NULL, expires_at = ? WHERE probe_key = ? AND lease_id = ?",
+								[Date.now() + cooldownMs, key, lease],
+							);
+						} else {
+							currentDb.run("DELETE FROM local_model_discovery_probe WHERE probe_key = ? AND lease_id = ?", [
+								key,
+								lease,
+							]);
+						}
+					});
+				} catch {
+					// The unfinished lease will expire automatically.
+				}
+			};
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+/** Secret-free identity of one probed provider endpoint. */
+export interface EndpointTypeCacheKey {
+	provider: string;
+	baseUrl: string;
+}
+
+/** Read raw endpoint-type detection JSON through the shared, corruption-recovering cache connection. */
+export function readCachedEndpointType(key: EndpointTypeCacheKey, dbPath?: string): string | undefined {
+	try {
+		return withModelCacheDb(
+			dbPath,
+			db =>
+				db
+					.query<{ detection: string }, [string, string]>(
+						"SELECT detection FROM endpoint_type_detection WHERE provider_id = ? AND base_url = ?",
+					)
+					.get(key.provider, key.baseUrl)?.detection,
+		);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Persist validated endpoint-type detection JSON; storage failures never interrupt a request. */
+export function writeCachedEndpointType(key: EndpointTypeCacheKey, detection: string, dbPath?: string): void {
+	try {
+		withModelCacheDb(dbPath, db => {
+			db.run("INSERT OR REPLACE INTO endpoint_type_detection (provider_id, base_url, detection) VALUES (?, ?, ?)", [
+				key.provider,
+				key.baseUrl,
+				detection,
+			]);
+		});
+	} catch {
+		// Detection persistence is best-effort, like model-cache persistence.
 	}
 }
 
@@ -1189,9 +1311,10 @@ function pruneOtherPolicies(db: Database, providerId: string, policy: string): v
  * found the payload unchanged and advanced only its freshness or authority;
  * `skipped` found the stored row already equal and wrote nothing;
  * `superseded` lost to a later write for the same provider before landing;
+ * `aborted` was cancelled by the caller's signal before landing and wrote nothing;
  * `failed` hit a storage error (cache writes are best-effort).
  */
-export type ModelCacheWriteOutcome = "written" | "refreshed" | "skipped" | "superseded" | "failed";
+export type ModelCacheWriteOutcome = "written" | "refreshed" | "skipped" | "superseded" | "aborted" | "failed";
 
 /** A provider snapshot serialized for storage as one payload row. */
 interface CacheRowWrite {
@@ -1393,17 +1516,26 @@ function recordWriteOutcome(write: CacheRowWrite, outcome: ModelCacheWriteOutcom
 }
 
 /**
- * Latest write claimed per cache row (`readCacheKey`). A queued write whose
- * claim is no longer the latest lands as `superseded`, so the most recent
- * call wins, as it did when every write was synchronous.
+ * Claim of the newest landed write per cache row (`readCacheKey`), in call
+ * order. A write called before it resolves `superseded` instead of landing, so
+ * the most recent call wins, as it did when every write was synchronous. A
+ * later write that is aborted or fails never lands, so an earlier one still
+ * lands in its place.
  */
-const latestWriteClaims = new Map<string, number>();
+const landedWriteClaims = new Map<string, number>();
 let writeClaims = 0;
 
-function claimWrite(key: string): number {
-	const claim = ++writeClaims;
-	latestWriteClaims.set(key, claim);
-	return claim;
+function claimWrite(): number {
+	return ++writeClaims;
+}
+
+/** Whether a write called after `claim` has already landed for `key`. */
+function isSuperseded(key: string, claim: number, landedNow?: ReadonlyMap<string, number>): boolean {
+	return Math.max(landedWriteClaims.get(key) ?? 0, landedNow?.get(key) ?? 0) > claim;
+}
+
+function recordLandedClaim(key: string, claim: number, landed: Map<string, number> = landedWriteClaims): void {
+	if ((landed.get(key) ?? 0) < claim) landed.set(key, claim);
 }
 
 /**
@@ -1428,11 +1560,10 @@ export function writeModelCache<TApi extends Api>(
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
 ): ModelCacheWriteOutcome {
-	let claimed: { key: string; claim: number } | undefined;
 	try {
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const key = readCacheKey(resolvedPath, providerId);
-		claimed = { key, claim: claimWrite(key) };
+		const claim = claimWrite();
 		readRowCache.delete(key);
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		for (const model of models) builder.add(model);
@@ -1440,14 +1571,12 @@ export function writeModelCache<TApi extends Api>(
 		const outcome = runModelCacheDb(resolvedPath, shared, db =>
 			storedRowUnchanged(db, write) ? "skipped" : db.transaction(() => applyCacheRowWrite(db, write)).immediate(),
 		);
+		recordLandedClaim(key, claim);
 		recordWriteOutcome(write, outcome);
 		return outcome;
 	} catch {
 		// Cache writes are best-effort; failures should not break model resolution.
 		return "failed";
-	} finally {
-		// Keep a later write's claim, if any.
-		if (claimed && latestWriteClaims.get(claimed.key) === claimed.claim) latestWriteClaims.delete(claimed.key);
 	}
 }
 
@@ -1458,8 +1587,12 @@ export function writeModelCache<TApi extends Api>(
  * through a shared writer whose short transactions batch other providers'
  * rows and wait out another process's write lock asynchronously. Resolves once
  * the row is stored (or found unchanged); until then readers see the previous
- * row whole. When the same provider is written again before this lands, the
- * later write wins and this one resolves `superseded`.
+ * row whole. When a write of the same provider called after this one lands
+ * first, it wins and this one resolves `superseded`; a later write that is
+ * aborted or fails leaves this one to land. Once `signal` aborts,
+ * the row is never stored: a write still serializing resolves `aborted` when
+ * serialization ends, and one queued behind another connection's write lock
+ * resolves `aborted` at once.
  */
 export async function writeModelCacheAsync<TApi extends Api>(
 	providerId: string,
@@ -1470,7 +1603,9 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	dbPath?: string,
 	staticHeaderSources: readonly Model<TApi>[] = [],
 	restorableHeaderFallback?: Record<string, string>,
+	signal?: AbortSignal,
 ): Promise<ModelCacheWriteOutcome> {
+	if (signal?.aborted) return "aborted";
 	let target: { resolvedPath: string; shared: boolean };
 	try {
 		target = resolveCacheDb(dbPath);
@@ -1479,26 +1614,25 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	}
 	const { resolvedPath, shared } = target;
 	const key = readCacheKey(resolvedPath, providerId);
-	const claim = claimWrite(key);
+	const claim = claimWrite();
 	// Keeps one connection to a non-default path for the comparison and the write.
 	using _connection = retainModelCacheConnection(dbPath);
 	try {
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		await forEachInSlices(models, model => builder.add(model));
+		if (signal?.aborted) return "aborted";
 		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
-		if (latestWriteClaims.get(key) !== claim) return "superseded";
+		if (isSuperseded(key, claim)) return "superseded";
 		if (runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, write))) {
+			recordLandedClaim(key, claim);
 			recordWriteOutcome(write, "skipped");
 			return "skipped";
 		}
 		const { promise, resolve } = Promise.withResolvers<ModelCacheWriteOutcome>();
-		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, settle: resolve });
+		enqueueCacheWrite({ resolvedPath, shared, key, claim, write, signal, settle: resolve });
 		return await promise;
 	} catch {
 		return "failed";
-	} finally {
-		// Keep a later write's claim, if any.
-		if (latestWriteClaims.get(key) === claim) latestWriteClaims.delete(key);
 	}
 }
 
@@ -1509,6 +1643,10 @@ interface QueuedCacheWrite {
 	key: string;
 	claim: number;
 	write: CacheRowWrite;
+	/** Cancels the row while it waits; it settles `aborted` and is never stored. */
+	signal?: AbortSignal;
+	/** Removes the abort listener `enqueueCacheWrite` attached to `signal`. */
+	detachAbort?: () => void;
 	settle: (outcome: ModelCacheWriteOutcome) => void;
 }
 
@@ -1519,6 +1657,12 @@ const WRITE_LOCK_RETRY_MS = 5;
 
 function enqueueCacheWrite(job: QueuedCacheWrite): void {
 	writeQueue.push(job);
+	const signal = job.signal;
+	if (signal) {
+		const onAbort = () => settleQueuedWrite(job, "aborted");
+		signal.addEventListener("abort", onAbort, { once: true });
+		job.detachAbort = () => signal.removeEventListener("abort", onAbort);
+	}
 	if (writerActive) return;
 	writerActive = true;
 	// Refreshes resumed by one settled fetch enqueue from successive microtasks;
@@ -1529,6 +1673,8 @@ function enqueueCacheWrite(job: QueuedCacheWrite): void {
 function settleQueuedWrite(job: QueuedCacheWrite, outcome: ModelCacheWriteOutcome): void {
 	const index = writeQueue.indexOf(job);
 	if (index >= 0) writeQueue.splice(index, 1);
+	job.detachAbort?.();
+	if (outcome === "written" || outcome === "refreshed" || outcome === "skipped") recordLandedClaim(job.key, job.claim);
 	if (outcome === "written" || outcome === "refreshed") readRowCache.delete(job.key);
 	recordWriteOutcome(job.write, outcome);
 	job.settle(outcome);
@@ -1551,7 +1697,11 @@ async function drainCacheWrites(): Promise<void> {
 	let lockWaitStart: number | undefined;
 	try {
 		while (writeQueue.length > 0) {
-			if (sliceSpent()) await yieldSlice();
+			if (sliceSpent()) {
+				await yieldSlice();
+				// Aborted rows leave the queue while the writer yields.
+				if (writeQueue.length === 0) break;
+			}
 			const { resolvedPath, shared } = writeQueue[0];
 			let landed: boolean;
 			try {
@@ -1587,14 +1737,16 @@ async function drainCacheWrites(): Promise<void> {
 function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 	if (!beginImmediateWithoutWaiting(db)) return false;
 	const landed: { job: QueuedCacheWrite; outcome: ModelCacheWriteOutcome }[] = [];
+	// Rows stored in this transaction, which a row called before them and queued after them loses to.
+	const landedNow = new Map<string, number>();
 	let failing: QueuedCacheWrite | undefined;
 	try {
 		for (const job of writeQueue) {
 			if (job.resolvedPath !== resolvedPath) continue;
 			failing = job;
-			const outcome =
-				latestWriteClaims.get(job.key) === job.claim ? applyCacheRowWrite(db, job.write) : "superseded";
+			const outcome = isSuperseded(job.key, job.claim, landedNow) ? "superseded" : applyCacheRowWrite(db, job.write);
 			failing = undefined;
+			if (outcome !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
 			landed.push({ job, outcome });
 			if (sliceSpent()) break;
 		}

@@ -43,6 +43,7 @@ import {
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
+	ledgerEntries,
 	planTurn,
 	replayPrompt,
 	toolResultImagesPrompt,
@@ -57,6 +58,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// An idle, turn-free ACP process can always be relaunched and reload its disk history.
+const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
 // agy <1.5.14 streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
 const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
@@ -123,6 +126,8 @@ export interface AgyHostOptions {
 	cancelTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
+	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
+	idleStopMs?: number;
 	schedule?: AgyScheduler;
 }
 
@@ -189,6 +194,7 @@ export class AgyHost implements ProviderSessionState {
 	#turn: Turn | undefined;
 	readonly #turns = new Set<Turn>();
 	#loading: object | undefined;
+	#idleStop: AgyTimer | undefined;
 	#contextTokens = 0;
 	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
@@ -204,6 +210,7 @@ export class AgyHost implements ProviderSessionState {
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
+			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
 			schedule: options.schedule ?? scheduleTimer,
 		};
 		if (
@@ -228,6 +235,7 @@ export class AgyHost implements ProviderSessionState {
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
+		this.#cancelIdleStop();
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
@@ -370,11 +378,13 @@ export class AgyHost implements ProviderSessionState {
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
+			this.#armIdleStop();
 		}
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
 	close(): void {
+		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
 	}
@@ -406,6 +416,21 @@ export class AgyHost implements ProviderSessionState {
 	#requireProcess(): AgyProcess {
 		if (!this.#process) throw new Error("Antigravity CLI process is unavailable");
 		return this.#process;
+	}
+
+	#cancelIdleStop(): void {
+		this.#idleStop?.cancel();
+		this.#idleStop = undefined;
+	}
+
+	/** Park an idle, turn-free ACP process briefly before stopping it; the next turn reloads the disk history. */
+	#armIdleStop(): void {
+		this.#cancelIdleStop();
+		if (!this.#process || this.hasPendingTurn) return;
+		this.#idleStop = this.#options.schedule(this.#options.idleStopMs, () => {
+			this.#idleStop = undefined;
+			if (this.#process && !this.hasPendingTurn) this.#stopProcess();
+		});
 	}
 
 	async #startProcess(
@@ -714,9 +739,11 @@ export class AgyHost implements ProviderSessionState {
 		this.#releaseHeld(step.writer);
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
 		step.writer.usage(this.#contextTokens);
-		const digest = transcriptDigest([...step.messages, step.writer.output]);
+		const transcript = [...step.messages, step.writer.output];
+		const digest = transcriptDigest(transcript);
+		const entries = ledgerEntries(transcript);
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
-		this.#ledger = { count: step.messages.length + 1, digest, pendingToolCallId: id };
+		this.#ledger = { entries, pendingToolCallId: id };
 		step.done.resolve();
 		return result.promise;
 	}
@@ -851,7 +878,9 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		writer.usage(this.#contextTokens, response.usage);
-		const digest = transcriptDigest([...step.messages, writer.output]);
+		const transcript = [...step.messages, writer.output];
+		const digest = transcriptDigest(transcript);
+		const entries = ledgerEntries(transcript);
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
@@ -866,7 +895,7 @@ export class AgyHost implements ProviderSessionState {
 			digest,
 			checkpoint,
 		});
-		this.#ledger = { count: step.messages.length + 1, digest };
+		this.#ledger = { entries };
 		step.done.resolve();
 	}
 

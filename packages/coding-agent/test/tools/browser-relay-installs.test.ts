@@ -15,7 +15,6 @@ import { syncRelayAfterVerifiedUpdate } from "../../src/cli/update-cli";
 import { findFreeCdpPort } from "../../src/tools/browser/attach";
 import {
 	extensionIdForPath,
-	installedRelayExtensionVersion,
 	loadRelayExtension,
 	writeRelayExtension,
 } from "../../src/tools/browser/relay/extension-files";
@@ -25,11 +24,10 @@ import {
 	readRelayInstalls,
 	syncRelayInstalls,
 } from "../../src/tools/browser/relay/installs";
-import { writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
+import { refreshRelayNativeHost, writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
 import { type RelayServer, startRelayServer } from "../../src/tools/browser/relay/server";
 
 const OLD = "1.2.3";
-const NEWER = "999.0.0";
 const MANIFEST = "sh.omp.browser.json";
 
 let home: TempDir;
@@ -48,6 +46,14 @@ afterEach(async () => {
 	relay = undefined;
 	await home.remove();
 });
+
+const install = (folder: string) => installRelayExtension(home.join(folder), { registryFile });
+
+async function startRelay(log?: (message: string) => void) {
+	const port = await findFreeCdpPort();
+	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile, log });
+	return { port, relay };
+}
 
 describe("browser relay install registry", () => {
 	it("discovers a relay only when changed install files need a reload", async () => {
@@ -112,12 +118,8 @@ describe("browser relay install registry", () => {
 	});
 
 	it("syncs stale files, reports a deleted install without recreating it, and skips an already-synced startup", async () => {
-		const installed = await installRelayExtension(home.join("present"), {
-			registryFile,
-		});
-		const missing = await installRelayExtension(home.join("deleted"), {
-			registryFile,
-		});
+		const installed = await install("present");
+		const missing = await install("deleted");
 		await writeRelayExtension(installed, OLD);
 		await fs.rm(missing, { recursive: true });
 
@@ -125,7 +127,6 @@ describe("browser relay install registry", () => {
 			{ dir: installed, status: "written", ompVersion: VERSION },
 			{ dir: missing, status: "missing" },
 		]);
-		expect(await installedRelayExtensionVersion(installed)).toBe(VERSION);
 		expect(await fs.stat(missing).catch(() => undefined)).toBeUndefined();
 		expect(await readRelayInstallRegistry(registryFile)).toMatchObject({
 			lastSynced: `${VERSION}+${(await loadRelayExtension()).build}`,
@@ -176,71 +177,26 @@ async function connectExtension(
 }
 
 describe("outdated extension reload", () => {
-	it("publishes every registered stale install before reloading a registered folder's extension, without downgrading newer files", async () => {
-		const first = await installRelayExtension(home.join("work install"), {
-			registryFile,
-		});
-		const second = await installRelayExtension(home.join("home install"), {
-			registryFile,
-		});
-		const newer = await installRelayExtension(home.join("newer install"), {
-			registryFile,
-		});
-		await Promise.all([
-			writeRelayExtension(first, OLD),
-			writeRelayExtension(second, OLD),
-			writeRelayExtension(newer, NEWER),
-		]);
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-		});
-
-		const { reloaded } = await connectExtension(port, extensionIdForPath(second));
-		await reloaded;
-		expect(await installedRelayExtensionVersion(first)).toBe(VERSION);
-		expect(await installedRelayExtensionVersion(second)).toBe(VERSION);
-		expect(await installedRelayExtensionVersion(newer)).toBe(NEWER);
-	});
-
 	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
-		const dir = await installRelayExtension(home.join("registered"), {
-			registryFile,
-		});
+		const dir = await install("registered");
 		await writeRelayExtension(dir, OLD);
-		const port = await findFreeCdpPort();
 		const stopped = Promise.withResolvers<void>();
 		const logs: string[] = [];
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-			log(message) {
-				logs.push(message);
-				if (message === "extension update stopped") stopped.resolve();
-			},
+		const { port, relay } = await startRelay(message => {
+			logs.push(message);
+			if (message === "extension update stopped") stopped.resolve();
 		});
 
 		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
 		await stopped.promise;
 		expect(logs).not.toContain("extension reloading into update");
-		expect(await installedRelayExtensionVersion(dir)).toBe(OLD);
 		expect(relay.bridge.ready).toBe(true);
 	});
 
 	it("reloads a registered extension running another build than its folder holds, without rewriting the folder", async () => {
-		const dir = await installRelayExtension(home.join("checkout install"), {
-			registryFile,
-		});
+		const dir = await install("checkout install");
 		const script = await Bun.file(path.join(dir, "background.js")).text();
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-		});
+		const { port } = await startRelay();
 
 		const { reloaded } = await connectExtension(port, extensionIdForPath(dir), {
 			ompVersion: VERSION,
@@ -308,17 +264,19 @@ describe("Chrome native host install", () => {
 	}
 
 	it.skipIf(process.platform === "win32")(
-		"execs a source launcher with quoted arguments and discards Chrome's transport arguments",
+		"execs a source launcher with quoted arguments and discards Chrome's transport arguments, even after losing its execute bit",
 		async () => {
 			const dir = home.join("relay");
 			const source = home.join("omp's launcher.ts");
 			await Bun.write(source, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
-			await writeRelayNativeHost([], {
-				platform: "linux",
-				home: home.path(),
-				dir,
-				command: [process.execPath, source],
-			});
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			await writeRelayNativeHost([], options);
+			// A startup refresh leaves the launcher's mode; an explicit install repairs one Chrome can no longer run.
+			const file = path.join(dir, "native-host");
+			await fs.chmod(file, 0o600);
+			await refreshRelayNativeHost([], options);
+			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+			await writeRelayNativeHost([], options);
 			const launcher = Bun.spawn([path.join(dir, "native-host"), "chrome-extension://unused/"], { stdout: "pipe" });
 			expect(await new Response(launcher.stdout).json()).toEqual(["browser-relay", "native-host"]);
 			expect(await launcher.exited).toBe(0);

@@ -157,6 +157,7 @@ export interface ToolResultMessage {
 	attribution?: Attribution;
 	prunedAt?: number;
 	useless?: boolean;
+	noop?: boolean;
 }
 
 export interface BashExecutionMessage {
@@ -505,6 +506,8 @@ export interface SessionState {
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
 	interruptMode?: InterruptMode;
+	/** Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`. */
+	continueShortcuts?: string[];
 	sessionFile?: string;
 	sessionName?: string;
 	autoCompactionEnabled?: boolean;
@@ -545,6 +548,8 @@ export interface BashResult {
 	outputBytes: number;
 	exitCode?: number;
 	timedOut?: boolean;
+	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
+	outputIncomplete?: boolean;
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */
@@ -566,6 +571,8 @@ export interface BashResult {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
@@ -673,6 +680,7 @@ export interface PromoteQueuedMessageResult {
 /** Queued user content withdrawn from the queue, as the editor would restore it. */
 export interface RestoredQueuedMessage {
 	text: string;
+	richText?: unknown;
 	images?: ImageContent[];
 }
 
@@ -1313,6 +1321,8 @@ export interface BtwDeltaEvent {
 export interface BtwRecordEvent {
 	type: "btw_record";
 	record: BtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
+	inject?: string;
 }
 
 /** Output of a builtin slash command. */
@@ -1530,7 +1540,7 @@ export interface AnswersUiResponse {
 export interface DataUiResponse {
 	type: "extension_ui_response";
 	id: string;
-	/** Submitted values by control `name`: a string, a number, or a string array. */
+	/** Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted). */
 	data: Record<string, unknown>;
 }
 
@@ -1557,6 +1567,7 @@ export interface HostToolResultPayload {
 	details?: unknown;
 	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 	providerMetadata?: Record<string, unknown>;
 }
 
@@ -1699,6 +1710,7 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+	sessionId?: string;
 }
 
 export interface ClearContextResult {
@@ -1706,7 +1718,8 @@ export interface ClearContextResult {
 }
 
 export interface OpenSessionParams {
-	sessionDir: string;
+	sessionDir?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -1930,7 +1943,8 @@ export interface ExportHtmlResult {
 }
 
 export interface SwitchSessionParams {
-	sessionPath: string;
+	sessionPath?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -2030,6 +2044,8 @@ export interface PredictWordFeedbackParams {
 export interface BtwParams {
 	question: string;
 	recordId?: string;
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. */
+	inject?: boolean;
 }
 
 export interface BtwResult {

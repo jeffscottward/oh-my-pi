@@ -21,6 +21,8 @@
  *
  * - `present(factory, { live, before })` appends to `shell.transcript` (before
  *   `before`), settled unless `live`; `presentCommandOutput` appends settled.
+ *   `presentAssistant`, `presentMessage`, `presentEvent` and the other block
+ *   presenters run the real transcript presenter.
  * - `showEditorAreaDialog(factory, options)` opens the view as a shell overlay
  *   (focus moves in; closing restores it).
  * - Working rows keep real state: `working` follows `showWorking` /
@@ -64,17 +66,23 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
 import type { BlockOptions, InputInterceptor, OverlayOptions } from "../../src/ui/shell";
+import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type JSXNode, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import type { RichText, RichTextNode } from "@oh-my-pi/pi-wire";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 
 type AnyFn = (...args: never[]) => unknown;
 
-/** Partial at every depth; function members keep their exact signature. */
-export type Deep<T> = T extends AnyFn ? T : T extends object ? { [K in keyof T]?: Deep<T[K]> } : T;
+/** Partial at every object depth; functions and recursive RichText payloads remain intact. */
+export type Deep<T> = T extends AnyFn | RichTextNode | readonly RichText[]
+	? T
+	: T extends object
+		? { [K in keyof T]?: Deep<T[K]> }
+		: T;
 
 export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & { viewSession?: Deep<AgentSession> };
 export type SessionOverrides = Deep<AgentSession>;
@@ -136,6 +144,7 @@ export function createSessionStub(
 		isTtsrAbortPending: false,
 		retryAttempt: 0,
 		messages: [],
+		modelMentions: [],
 		model: undefined,
 		sessionFile: undefined,
 		skills: [],
@@ -207,6 +216,8 @@ export function createMcpManagerStub(overrides?: McpManagerOverrides): MCPManage
 		getConnectionStatus: vi.fn(() => "connected" as const),
 		getConnectedServers: vi.fn(() => []),
 		getAllServerNames: vi.fn(() => []),
+		listServers: vi.fn(() => []),
+		describeServer: vi.fn(() => undefined),
 		getSource: vi.fn(() => undefined),
 		getBuiltinDrops: vi.fn(() => new Map<string, MCPDroppedServer>()),
 		getServerConfig: vi.fn(() => undefined),
@@ -287,7 +298,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		if (!options?.live) shell.transcript.settle(block);
 		return block;
 	};
-	const ctx = {
+	let editorAreaDialog: OverlayHandle | undefined;
+	const ctx: ContextOverrides = {
 		shell,
 		composer: frame.composer,
 		hud: frame.hud,
@@ -297,9 +309,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		suspend: <R>(run: () => Promise<R>) => run(),
 		dialogVim: vi.fn(() => undefined),
 		setTerminalProgress: vi.fn(),
-		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) =>
-			shell.overlays.show(factory, options),
-		),
+		showEditorAreaDialog: vi.fn((factory: () => JSXNode, options?: OverlayOptions) => {
+			editorAreaDialog = shell.overlays.show(factory, options);
+			return editorAreaDialog;
+		}),
+		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncExtensionLinks: vi.fn(),
@@ -312,6 +326,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		presentToolCall: vi.fn((...args: Parameters<TranscriptPresenter["presentToolCall"]>) =>
 			presenter().presentToolCall(...args),
 		),
+		presentFileChanges: vi.fn((...args: Parameters<TranscriptPresenter["presentFileChanges"]>) =>
+			presenter().presentFileChanges(...args),
+		),
 		presentReadGroup: vi.fn((...args: Parameters<TranscriptPresenter["presentReadGroup"]>) =>
 			presenter().presentReadGroup(...args),
 		),
@@ -323,6 +340,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		),
 		presentExecRun: vi.fn((...args: Parameters<TranscriptPresenter["presentExecRun"]>) =>
 			presenter().presentExecRun(...args),
+		),
+		presentEvent: vi.fn((...args: Parameters<TranscriptPresenter["presentEvent"]>) =>
+			presenter().presentEvent(...args),
 		),
 		flushPendingExecRuns: vi.fn(() => presenter().flushPendingExecRuns()),
 		clearPendingExecRuns: vi.fn(() => presenter().clearPendingExecRuns()),
@@ -415,6 +435,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		hookEditor: undefined,
 		composerOwner: undefined,
 		approvalOwnsComposer: false,
+		isAddressable: vi.fn(() => false),
+		sendToAgent: vi.fn(async () => {}),
+		drawsFleetReceipts: vi.fn(() => false),
 		todoPhases: [],
 		init: vi.fn(async () => {}),
 		present: vi.fn(present),
@@ -431,6 +454,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showPinnedError: vi.fn(),
 		clearPinnedError: vi.fn(),
 		showHookInput: vi.fn(async () => undefined),
+		invalidateSecretsAutocomplete: vi.fn(),
 		showHookSelector: vi.fn(async () => undefined),
 		addMessageToChat: vi.fn(() => []),
 		showCommandReport: vi.fn(),
@@ -457,7 +481,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		flushPendingModelSwitch: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
-	} satisfies ContextOverrides;
+	};
 	layer(ctx, overrides, RESOLVED_AHEAD);
 	displays.set(ctx, display);
 	inputs.set(ctx, input);

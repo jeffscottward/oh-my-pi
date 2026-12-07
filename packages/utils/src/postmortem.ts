@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import { APP_NAME } from "./dirs";
 import * as logger from "./logger";
-import { isTerminalStderrSuppressed, restoreTerminalStderr } from "./stderr-guard";
+import { isTerminalOutputGuarded, releaseTerminalOutput } from "./terminal-output-guard";
 import { toError } from "./type-guards";
 
 // Cleanup reasons, in order of priority/meaning.
@@ -311,6 +311,15 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 
 // CLI-owned main threads handle signals and fatal errors; workers handle exit only.
 let inspectorOpened = false;
+let debugSignalHandler: (() => Promise<void>) | undefined;
+
+/**
+ * Set what SIGUSR2 runs on a CLI-owned main thread (out-of-band debug actions such as
+ * `omp debug`); `undefined` clears it. A rejection is logged, never fatal.
+ */
+export function setDebugSignalHandler(handler: (() => Promise<void>) | undefined): void {
+	debugSignalHandler = handler;
+}
 
 /** Origin of an EPIPE raised by a process communication channel. */
 export type BrokenPipeSource = "ipc-send" | "stdio-write";
@@ -680,7 +689,7 @@ export function isTerminalDeclaredDead(): boolean {
 /** Write a final report to stderr once terminal owners have handed the terminal back. */
 function writeTerminalReport(output: string): void {
 	if (terminalDeclaredDead) return;
-	restoreTerminalStderr();
+	releaseTerminalOutput();
 	// A revoked terminal can make stream writes raise another fatal error. Use
 	// the descriptor directly so failure stays synchronous and contained.
 	try {
@@ -718,7 +727,7 @@ async function exitAfterFatal(
 	// Capture the actual file that received the stack (including a rotation suffix).
 	// A pipe or redirected stderr retains the detailed report for its consumer.
 	const interactive =
-		process.stdin.isTTY && process.stdout.isTTY && (isTerminalStderrSuppressed() || process.stderr.isTTY);
+		process.stdin.isTTY && process.stdout.isTTY && (isTerminalOutputGuarded("stderr") || process.stderr.isTTY);
 	const file = interactive ? logger.currentLogFile() : undefined;
 	const output = file
 		? formatTerminalFatalError(label, err, file)
@@ -823,6 +832,14 @@ export function installProcessHandlers(): void {
 			inspector.open(undefined, undefined, false);
 			const url = inspector.url();
 			process.stderr.write(`Inspector opened: ${url}\n`);
+		})
+		.on("SIGUSR2", () => {
+			const handler = debugSignalHandler;
+			if (!handler) {
+				logger.warn("SIGUSR2 received but no debug signal handler is registered");
+				return;
+			}
+			handler().catch(err => logger.error("Debug signal handler failed", { err }));
 		})
 		.on("uncaughtException", async thrown => {
 			// Expected cleanup is safe globally; unrelated synchronous errors stay fatal.

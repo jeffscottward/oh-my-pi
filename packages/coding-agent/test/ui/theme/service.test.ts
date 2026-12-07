@@ -14,6 +14,7 @@ import {
 	setColorBlindMode,
 	setSymbolPreset,
 	setTerminalAppearance,
+	setTerminalSymbolPreset,
 	setTheme,
 	setThemeSlot,
 	stopThemeWatcher,
@@ -28,6 +29,7 @@ const DARK_TRUECOLOR = {
 	dark: true,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 } as const;
 
 let changes: ThemeChange[];
@@ -45,9 +47,10 @@ beforeEach(() => {
 	unsubscribe = onThemeChange(change => changes.push(change));
 });
 
-afterEach(() => {
+afterEach(async () => {
 	unsubscribe();
 	stopThemeWatcher();
+	await setTerminalSymbolPreset(undefined);
 });
 
 afterAll(() => {
@@ -58,22 +61,10 @@ afterAll(() => {
 describe("theme service", () => {
 	it("starts in auto mode on the slot the terminal's appearance picks", () => {
 		expect(isAutoTheme()).toBe(true);
-		expect(getCurrentThemeName()).toBe("dark");
-		expect(currentTheme().dark).toBe(true);
-		expect(currentTheme().depth).toBe("truecolor");
+		expect([getCurrentThemeName(), currentTheme().dark, currentTheme().depth]).toEqual(["dark", true, "truecolor"]);
 
-		initTheme({
-			capabilities: {
-				truecolor: false,
-				colors: 256,
-				dark: false,
-				emoji: CONSERVATIVE_EMOJI,
-				styledUnderlines: false,
-			},
-		});
-		expect(getCurrentThemeName()).toBe("light");
-		expect(currentTheme().dark).toBe(false);
-		expect(currentTheme().depth).toBe("256");
+		initTheme({ capabilities: { ...DARK_TRUECOLOR, truecolor: false, colors: 256, dark: false } });
+		expect([getCurrentThemeName(), currentTheme().dark, currentTheme().depth]).toEqual(["light", false, "256"]);
 	});
 
 	it("follows appearance changes in auto mode as transient repaints", async () => {
@@ -97,8 +88,7 @@ describe("theme service", () => {
 
 	it("changes a slot's theme live in auto mode", async () => {
 		await setThemeSlot("dark", "titanium");
-		expect(getCurrentThemeName()).toBe("titanium");
-		expect(currentTheme().name).toBe("titanium");
+		expect([getCurrentThemeName(), currentTheme().name]).toEqual(["titanium", "titanium"]);
 		expect(changes).toEqual([{ cause: "settings", ephemeral: false }]);
 	});
 
@@ -147,6 +137,15 @@ describe("theme service", () => {
 		expect(currentTheme().symbols.preset).toBe("ascii");
 	});
 
+	it("keeps a terminal's symbol preset over the preference until the terminal hands it back", async () => {
+		await setTerminalSymbolPreset("nerd");
+		await setSymbolPreset("ascii");
+		initTheme({ capabilities: DARK_TRUECOLOR });
+		expect(currentTheme().symbols.preset).toBe("nerd");
+		await setTerminalSymbolPreset(undefined);
+		expect(currentTheme().symbols.preset).toBe("ascii");
+	});
+
 	it("remembers preferences that arrive before the service starts", () => {
 		stopThemeWatcher();
 		void setThemeSlot("dark", "titanium");
@@ -157,9 +156,11 @@ describe("theme service", () => {
 
 describe("theme queries", () => {
 	it("classifies themes by their status-line background", () => {
-		expect(isLightTheme("light")).toBe(true);
-		expect(isLightTheme("dark")).toBe(false);
-		expect(isLightTheme("no-such-theme-for-tests")).toBe(false);
+		expect(["light", "dark", "no-such-theme-for-tests"].map(name => isLightTheme(name))).toEqual([
+			true,
+			false,
+			false,
+		]);
 	});
 
 	it("lists built-ins without a file", async () => {

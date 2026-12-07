@@ -11,6 +11,8 @@
  * JSON boundary and every `switch` keeps a tolerant `default:` branch.
  */
 
+import type { RichTextPart } from "./rich-text";
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Content blocks
 // ═══════════════════════════════════════════════════════════════════════════
@@ -66,6 +68,8 @@ export interface WireUsage {
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
+	/** Structured prompt parts for display and replay. */
+	richText?: readonly RichTextPart[];
 	/** True if the message was injected by the system (e.g. auto-continue). */
 	synthetic?: boolean;
 	/** Unix timestamp in milliseconds. */
@@ -233,6 +237,8 @@ export interface SessionState {
 	contextUsage?: ContextUsage;
 	participants: Participant[];
 	isAborting?: boolean;
+	/** Texts that, submitted alone, resume the agent instead of prompting; absent from hosts that predate it (`.` and `c`). */
+	continueShortcuts?: string[];
 }
 
 export interface AgentSnapshot {
@@ -279,12 +285,26 @@ export interface AgentProgress {
 	}[];
 	recentOutput: string[];
 	toolCount: number;
+	/** Count of assistant requests (assistant message_end events) across the run. Drives the soft request budget guard. */
 	requests: number;
+	/** Cumulative input + output + cacheWrite tokens across all turns. Excludes cacheRead (re-reads cached context every turn, making cumulative sum misleading). */
 	tokens: number;
+	/**
+	 * Current per-turn occupied context: the latest assistant message's
+	 * provider-reported `usage.contextTokens` when present, else its billable
+	 * `totalTokens` minus orchestration tokens (the same accounting session
+	 * compaction uses). This is the number to compare against `contextWindow` —
+	 * what compaction decides on, what the user typically reads as "how full
+	 * is the context". Distinct from `tokens`, which is a lifetime
+	 * billing-volume counter.
+	 */
 	contextTokens?: number;
+	/** Model's context window in tokens, when known. Lets the UI render `<curr>/<window>` gauges. */
 	contextWindow?: number;
+	/** Cumulative billing cost in USD, accumulated incrementally from message_end events. */
 	cost: number;
 	durationMs: number;
+	/** Resolved model display string in the form `<provider>/<id>`, optionally suffixed with `:<thinkingLevel>` when the level was set explicitly. Undefined when the model could not be resolved. */
 	resolvedModel?: string;
 }
 
@@ -337,6 +357,18 @@ export type CollabUiRequestDraft =
 
 export type CollabUiRequest = CollabUiRequestDraft & { reqId: number };
 
+/**
+ * The file a host read a transcript from, as decimal strings of its exact `stat` values. A full
+ * rewrite renames a new file over the transcript's path, so the identity changes; an append keeps it.
+ * A value the host's file system does not report is left out.
+ */
+export interface TranscriptFileIdentity {
+	dev?: string;
+	ino?: string;
+	/** Birth time in nanoseconds since the epoch. */
+	birthtimeNs?: string;
+}
+
 export type GuestFrame =
 	| {
 			t: "hello";
@@ -358,7 +390,20 @@ export type GuestFrame =
 	/** Empty Enter: interrupt a run that has queued input and continue it with that input. */
 	| { t: "deliver-queue" }
 	| { t: "agent-cmd"; cmd: "chat" | "kill" | "revive"; agentId: string; text?: string }
-	| { t: "fetch-transcript"; reqId: number; agentId: string; fromByte: number };
+	/**
+	 * `file`: the identity an earlier `transcript` reply named, sent with each read that continues from
+	 * it. When the transcript is now another file, the host answers `text: ""`, `newSize: 0`.
+	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. The host answers the
+	 * same way when none ends there any more (the transcript was rewritten).
+	 */
+	| {
+			t: "fetch-transcript";
+			reqId: number;
+			agentId: string;
+			fromByte: number;
+			atRecordStart?: true;
+			file?: TranscriptFileIdentity;
+	  };
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -395,8 +440,11 @@ export type HostFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
-	/** Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base. */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string }
+	/**
+	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
+	 * `file`: the identity of the file read, absent on an error or a start-over.
+	 */
+	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
@@ -665,7 +713,9 @@ export type RelayControlToHost = { t: "peer-joined" | "peer-left"; peer: number 
 export type RelayControlToGuest = { t: "room-closed" };
 export type RelayControlMessage = RelayControlToHost | RelayControlToGuest;
 
+export * from "./rich-text";
 export * from "./shell-trace";
 export * from "./shell-viz";
+export * from "./spotlight";
 export * from "./stream";
 export * from "./tsp";

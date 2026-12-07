@@ -6,15 +6,16 @@
  */
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { FindToolDetails } from "../details/find";
+import { earlierCalls, OBSERVED_BY } from "../earlier-calls";
 import { ToolError } from "../tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { sessionResolveContext } from "../../internal-urls/context";
 import { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
 import {
-	hasNativeJudge,
 	type JudgeDeps,
+	judgeGateOpen,
 	journalJudgmentUsage,
 	nativeJudgeRejection,
 	resolveJudge,
@@ -57,11 +58,11 @@ const RANGES_SHOWN = 3;
  * Gates tool creation and the `find` hints in sibling tool prompts.
  */
 export function isFindEnabled(session: ToolSession): boolean {
-	const mode = cfgFindEnabled.get(session.settings);
-	if (mode !== "auto") return mode === "on";
-	return (
-		session.modelRegistry !== undefined &&
-		hasNativeJudge(session.settings, session.modelRegistry, session.getActiveModel?.())
+	return judgeGateOpen(
+		cfgFindEnabled.get(session.settings),
+		session.settings,
+		session.modelRegistry,
+		session.getActiveModel?.(),
 	);
 }
 
@@ -97,7 +98,10 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		params: FindToolInput,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const query = params.query.trim();
 		if (query.length === 0) throw new ToolError("`query` must be a non-empty description");
 		const cwd = this.session.cwd;

@@ -5,26 +5,24 @@
  * synchronous predicates (`isKnownDir`, `isKnownProvider`) to disambiguate
  * `head/tail` queries between provider-scoped models and directory-scoped files.
  */
+import { parseModelMentionModifier } from "../../session/model-mention-syntax";
 import { getGithubRefContext } from "../github-ref";
 import { extractAtFilePrefix, isExplicitFilePath, MODEL_MENTION_CONTEXT_RE } from "../tokens";
-import type { MentionCategoryId, MentionQuery, MentionSubKind } from "./types";
+import type { MentionCategoryId, MentionModelSuffix, MentionQuery, MentionSubKind } from "./types";
 
 /** What an `@<namespace>:` token locks a mention to. */
 export interface MentionNamespaceRule {
 	readonly category: MentionCategoryId;
-	readonly subKind?: MentionSubKind;
 }
 
 /** Explicit category prefixes in palette order. */
 export const MENTION_NAMESPACES = {
 	m: { category: "models" },
-	p2p: { category: "agents" },
-	ses: { category: "sessions" },
+	chat: { category: "chat" },
 	git: { category: "vcs" },
-	pr: { category: "forge", subKind: "pr" },
-	iss: { category: "forge", subKind: "issue" },
 	mcp: { category: "mcp" },
 	ssh: { category: "ssh" },
+	s: { category: "secrets" },
 } as const satisfies Readonly<Record<string, MentionNamespaceRule>>;
 
 export type MentionNamespace = keyof typeof MENTION_NAMESPACES;
@@ -63,8 +61,25 @@ function vcsSubKind(key: string): MentionSubKind | undefined {
 		case "commit":
 		case "tag":
 		case "diff":
+		case "pr":
+		case "issue":
+		case "github":
 			return key;
 	}
+}
+
+/**
+ * The `@git:` sub-kind and the query after it: `@git:pr:opus` narrows to pull requests, `@git:#12`
+ * names a GitHub number, and `@git:main` stays a plain ref query.
+ */
+function splitVcsSubKind(rest: string): { subKind?: MentionSubKind; rest: string } {
+	if (rest.startsWith("#")) return { subKind: "github", rest: rest.slice(1) };
+	const colon = rest.indexOf(":");
+	if (colon > 0) {
+		const subKind = vcsSubKind(rest.slice(0, colon).toLowerCase());
+		if (subKind) return { subKind, rest: rest.slice(colon + 1) };
+	}
+	return { rest };
 }
 
 /** Optional synchronous hints for disambiguating `head/tail` slash tokens. */
@@ -73,16 +88,32 @@ export interface MentionParseOptions {
 	readonly isKnownDir?: (head: string) => boolean;
 }
 
+const SECRET_MENTION_PREFIX_RE = /(?:^|[\s"'`(<=])(@s:[^\s"'`()<>@=]*)$/i;
 const FILE_LINE_SUFFIX_RE = /^(.+)(:\d+(?:-\d*)?)$/;
-const EFFORT_FRAGMENT_RE = /^[a-z]*$/i;
+const MODIFIER_FRAGMENT_RE = /^[a-z]*$/i;
 const HEX_SHA_LOCK_RE = /^[0-9a-f]{7,40}$/i;
 
-function splitModelEffortSuffix(body: string): { base: string; effortSuffix?: string } {
+/**
+ * Split a model mention body at its trailing `:<effort>`/`:<speed>` fragment and at most one
+ * complete modifier before it: `opus:high:f` → base `opus`, fixed `high`, typed `f`.
+ */
+export function splitModelSuffix(body: string): { base: string; suffix?: MentionModelSuffix } {
 	const colon = body.lastIndexOf(":");
 	if (colon <= 0) return { base: body };
-	const tail = body.slice(colon + 1);
-	if (!EFFORT_FRAGMENT_RE.test(tail)) return { base: body };
-	return { base: body.slice(0, colon), effortSuffix: tail.toLowerCase() };
+	const typed = body.slice(colon + 1);
+	if (!MODIFIER_FRAGMENT_RE.test(typed)) return { base: body };
+	let base = body.slice(0, colon);
+	const previous = base.lastIndexOf(":");
+	const fixed = previous > 0 ? parseModelMentionModifier(base.slice(previous + 1).toLowerCase()) : undefined;
+	if (fixed) base = base.slice(0, previous);
+	return { base, suffix: { typed: typed.toLowerCase(), literal: body, ...(fixed ? { fixed } : {}) } };
+}
+
+/** Detect an explicit `@s:` token even when no Secrets source is registered. */
+export function extractSecretMentionPrefix(text: string): string | undefined {
+	const prefix = extractAtFilePrefix(text);
+	if (prefix) return /^@s:/i.test(prefix) ? prefix : undefined;
+	return SECRET_MENTION_PREFIX_RE.exec(text)?.[1];
 }
 
 /**
@@ -92,23 +123,23 @@ function splitModelEffortSuffix(body: string): { base: string; effortSuffix?: st
 export function parseMentionQuery(textBeforeCursor: string, options?: MentionParseOptions): MentionQuery | null {
 	if (!textBeforeCursor) return null;
 
-	// 1. `^model[:effort]` shortcut → unified engine locked to Models.
+	// 1. `^model[:effort][:speed]` shortcut → unified engine locked to Models.
 	const modelMatch = MODEL_MENTION_CONTEXT_RE.exec(textBeforeCursor);
 	if (modelMatch) {
 		const prefix = modelMatch[1]!;
 		const rawBody = prefix.slice(1);
-		const { base, effortSuffix } = splitModelEffortSuffix(rawBody);
+		const { base, suffix } = splitModelSuffix(rawBody);
 		return {
 			trigger: "^",
 			prefix,
 			rawBody,
-			query: effortSuffix !== undefined ? base : rawBody,
+			query: base,
 			syntaxLock: "models",
-			...(effortSuffix !== undefined ? { modelEffortSuffix: effortSuffix } : {}),
+			...(suffix ? { modelSuffix: suffix } : {}),
 		};
 	}
 
-	// 2. `#<N>` / `pr #<N>` / `issue #<N>` shortcut → unified engine locked to GitHub.
+	// 2. `#<N>` / `pr #<N>` / `issue #<N>` shortcut → the GitHub half of Git.
 	const ghRef = getGithubRefContext(textBeforeCursor);
 	if (ghRef) {
 		return {
@@ -116,13 +147,13 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 			prefix: ghRef.prefix,
 			rawBody: ghRef.number,
 			query: ghRef.number,
-			syntaxLock: "forge",
-			...(ghRef.qualifier ? { subKind: ghRef.qualifier } : {}),
+			syntaxLock: "vcs",
+			subKind: ghRef.qualifier ?? "github",
 		};
 	}
 
 	// 3. `@...` unified trigger (quoted or unquoted).
-	const atPrefix = extractAtFilePrefix(textBeforeCursor);
+	const atPrefix = extractAtFilePrefix(textBeforeCursor) ?? SECRET_MENTION_PREFIX_RE.exec(textBeforeCursor)?.[1];
 	if (!atPrefix) return null;
 
 	const quoted = atPrefix.startsWith('@"');
@@ -138,14 +169,15 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 		};
 	}
 
-	// `@#` or `@#123` → hard-lock GitHub PR/Issue lookup.
+	// `@#` or `@#123` → hard-lock the GitHub half of Git.
 	if (rawBody.startsWith("#")) {
 		return {
 			trigger: "@",
 			prefix: atPrefix,
 			rawBody,
 			query: rawBody.slice(1),
-			syntaxLock: "forge",
+			syntaxLock: "vcs",
+			subKind: "github",
 		};
 	}
 
@@ -153,24 +185,22 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 	const scoped = splitMentionNamespace(rawBody);
 	if (scoped.namespace) {
 		const rule: MentionNamespaceRule = MENTION_NAMESPACES[scoped.namespace];
+		let subKind: MentionSubKind | undefined;
 		let rest = scoped.rest;
-		let subKind = rule.subKind;
 		if (rule.category === "vcs") {
-			const colon = rest.indexOf(":");
-			if (colon > 0) {
-				subKind = vcsSubKind(rest.slice(0, colon).toLowerCase());
-				if (subKind) rest = rest.slice(colon + 1);
-			}
+			const split = splitVcsSubKind(rest);
+			subKind = split.subKind;
+			rest = split.rest;
 		}
-		const modelSplit = rule.category === "models" ? splitModelEffortSuffix(rest) : undefined;
+		const modelSplit = rule.category === "models" ? splitModelSuffix(rest) : undefined;
 		return {
 			trigger: "@",
 			prefix: atPrefix,
 			rawBody,
-			query: modelSplit?.effortSuffix !== undefined ? modelSplit.base : rest,
+			query: modelSplit?.base ?? rest,
 			syntaxLock: rule.category,
 			...(subKind ? { subKind } : {}),
-			...(modelSplit?.effortSuffix !== undefined ? { modelEffortSuffix: modelSplit.effortSuffix } : {}),
+			...(modelSplit?.suffix ? { modelSuffix: modelSplit.suffix } : {}),
 		};
 	}
 
@@ -213,22 +243,15 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 		syntaxLock = "vcs";
 	}
 
-	// Optional `:effort` suffix on an unlocked or model-locked query (`@opus:high`).
-	const effortSplit =
-		syntaxLock === undefined || syntaxLock === "models" ? splitModelEffortSuffix(rawBody) : undefined;
-	const modelEffortSuffix = effortSplit?.effortSuffix;
+	// Optional `:effort`/`:speed` suffix on an unlocked or model-locked query (`@opus:high:fast`).
+	const modelSplit = syntaxLock === undefined || syntaxLock === "models" ? splitModelSuffix(rawBody) : undefined;
 
 	return {
 		trigger: "@",
 		prefix: atPrefix,
 		rawBody,
-		query: modelEffortSuffix !== undefined ? effortSplit!.base : rawBody,
+		query: modelSplit?.base ?? rawBody,
 		...(syntaxLock ? { syntaxLock } : {}),
-		...(modelEffortSuffix !== undefined ? { modelEffortSuffix } : {}),
+		...(modelSplit?.suffix ? { modelSuffix: modelSplit.suffix } : {}),
 	};
-}
-
-/** Fast zero-I/O check whether `textBeforeCursor` ends inside a unified mention token. */
-export function isMentionTriggerContext(textBeforeCursor: string): boolean {
-	return parseMentionQuery(textBeforeCursor) !== null;
 }

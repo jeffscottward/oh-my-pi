@@ -1,5 +1,9 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
+	BranchSummaryEntry as CoreBranchSummaryEntry,
+	CompactionEntry as CoreCompactionEntry,
+} from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type {
 	ImageContent,
 	MessageAttribution,
 	ServiceTierByFamily,
@@ -7,6 +11,7 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
@@ -86,6 +91,15 @@ export interface SessionHeader {
 	 */
 	additionalDirectories?: string[];
 	parentSession?: string;
+	/** What created this session from `parentSession`. Absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** A rewind, edit or retry: the last entry it kept from `parentSession` (null: none, it went back to the start). */
+	forkedAt?: string | null;
+	/**
+	 * A rewind, edit or retry: the session whose own turns it went back into, the one it branches off in the
+	 * conversation. `parentSession` is the session it was made from, which itself may have gone back past there.
+	 */
+	branchOf?: string;
 	/**
 	 * Set, to the `parentSession` id, when this session is that same conversation
 	 * continued in a new file because it could not keep writing its own (another
@@ -105,10 +119,62 @@ export interface SessionHeader {
 	 * readers that see both transcripts leave them to the parent. Kept by sessions derived from the fork.
 	 */
 	inheritedThroughEntryId?: string;
+	/** Spend this session already held when it was forked: its counters start from zero above it. */
+	forkBaseline?: SessionSpend;
+}
+
+/** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
+export interface SessionSpend {
+	own: number;
+	subagents: number;
+	aiu?: AiuTotals;
+}
+
+/**
+ * What created a session from its {@link SessionHeader.parentSession}.
+ *
+ * Automatic, made by going back in a conversation:
+ * - `rewind`: Esc Esc, `/branch`, the rewind selector, or the `branch` API (extensions, RPC, ACP)
+ * - `edit`, `retry`: a turn's Edit or Retry action
+ *
+ * Deliberate:
+ * - `fork`: `/fork`, a turn's Fork, `--fork` (also Tern's fork pane), or the `fork` API (RPC, ACP)
+ * - `btw`: a `/btw` answer taken into the conversation
+ * - `tan`: a `/tan` background agent's copy of the conversation
+ * - `transfer`: an arriving session transfer that diverged from the local copy
+ * - `collab`: a collab guest's replica of the host's session
+ * - `task`: a Task subagent's session
+ * - `linked`: a fresh session naming a parent without copying it (an extension, RPC, or ACP `newSession`)
+ */
+export type SessionForkTrigger = (typeof SESSION_FORK_TRIGGERS)[number];
+
+const SESSION_FORK_TRIGGERS = [
+	"rewind",
+	"edit",
+	"retry",
+	"fork",
+	"btw",
+	"tan",
+	"transfer",
+	"collab",
+	"task",
+	"linked",
+] as const;
+
+/** Forks made by going back in a conversation (rewind, edit, retry), as opposed to deliberate ones. */
+export function isAutomaticForkTrigger(trigger: SessionForkTrigger | undefined): boolean {
+	return trigger === "rewind" || trigger === "edit" || trigger === "retry";
+}
+
+/** A header's `forkTrigger`; undefined when it is absent or names no known trigger. */
+export function parseSessionForkTrigger(value: unknown): SessionForkTrigger | undefined {
+	return SESSION_FORK_TRIGGERS.find(trigger => trigger === value);
 }
 
 export interface NewSessionOptions {
 	parentSession?: string;
+	/** What created the session from `parentSession`; defaults to `linked`. Ignored without `parentSession`. */
+	forkTrigger?: SessionForkTrigger;
 	/** Provider prompt-cache identity to seed on the new session header. */
 	providerPromptCacheKey?: string;
 	taskPromptCacheKey?: string;
@@ -121,6 +187,11 @@ export interface NewSessionOptions {
 	additionalDirectories?: string[];
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
+	/**
+	 * Id of the new session in place of a minted one. A lowercase UUID no other session carries: callers taking it
+	 * from outside check it with `SessionManager.assertSessionIdAvailable` first.
+	 */
+	sessionId?: string;
 }
 
 export interface SessionEntryBase {
@@ -183,6 +254,11 @@ export interface CompletionRecord {
 	prompt?: string;
 	/** Reply text as the model produced it, before parsing. */
 	reply?: string;
+	/**
+	 * Composer predictions: whether the reply was offered as the composer's suggestion. Absent on other side
+	 * channels and on records written before it existed.
+	 */
+	offered?: boolean;
 }
 
 /** Usage from a model call that does not belong in the conversation transcript. */
@@ -253,45 +329,33 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	fallback?: ModelFallbackCause;
 }
 
+/** Agent sampling knobs that users can override for one session. */
+export type SamplingParameter = "temperature" | "topP" | "topK";
+
+/** A snapshot of session sampling overrides; omitted parameters inherit settings. */
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+
+/** Session-wide sampling state, recorded without moving the conversation leaf. */
+export interface SamplingChangeEntry extends SessionEntryBase {
+	type: "sampling_change";
+	sampling: SamplingOverrides;
+}
+
 export interface ServiceTierChangeEntry extends SessionEntryBase {
 	type: "service_tier_change";
 	serviceTier: ServiceTierByFamily | null;
 }
 
-export interface CompactionEntry<T = unknown> extends SessionEntryBase {
+export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, SessionEntryBase {
 	type: "compaction";
-	summary: string;
-	shortSummary?: string;
-	firstKeptEntryId: string;
-	tokensBefore: number;
 	/** Estimated context tokens after the rewrite (display metadata). */
 	tokensAfter?: number;
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
-	/** Last branch entry represented by provider-native replay history; later entries replay normally. */
-	providerReplayThroughEntryId?: string;
-	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
-	details?: T;
-	/** Hook-provided data to persist across compaction */
-	preserveData?: Record<string, unknown>;
-	/** True if generated by an extension, undefined/false if pi-generated (backward compatible) */
-	fromExtension?: boolean;
-	/**
-	 * Dead-end warning from the post-pass progress guard: the pass completed
-	 * but freed too little for maintenance to continue. Rendered on the
-	 * compaction divider.
-	 */
-	warning?: string;
 }
 
-export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
+export interface BranchSummaryEntry<T = unknown> extends CoreBranchSummaryEntry<T>, SessionEntryBase {
 	type: "branch_summary";
-	fromId: string;
-	summary: string;
-	/** Extension-specific data (not sent to LLM) */
-	details?: T;
-	/** True if generated by an extension, false if pi-generated */
-	fromExtension?: boolean;
 }
 
 /**
@@ -343,6 +407,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		titleChange: TitleChangeEntry;
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
+		samplingChange: SamplingChangeEntry;
 	}
 }
 
@@ -371,11 +436,13 @@ export interface CredentialPinEntry extends SessionEntryBase {
 	hash: string;
 }
 
-/** Session init entry - captures initial context for subagent sessions (debugging/replay). */
-export interface SessionInitEntry extends SessionEntryBase {
-	type: "session_init";
-	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
-	systemPrompt: string[] | string;
+/**
+ * What a subagent session was spawned with: the `session_init` payload `SessionManager.appendSessionInit`
+ * records and a cold revive rebuilds the subagent from.
+ */
+export interface PersistedSessionInit {
+	/** System prompt blocks exactly as sent to the model. */
+	systemPrompt: string[];
 	/** Initial task/user message */
 	task: string;
 	/** Tools available to the agent */
@@ -394,6 +461,11 @@ export interface SessionInitEntry extends SessionEntryBase {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/**
+	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
+	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
+	 */
+	taskEffortCeiling?: boolean;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
@@ -408,6 +480,15 @@ export interface SessionInitEntry extends SessionEntryBase {
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
 	readSummarize?: boolean;
+	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
+	memory?: boolean;
+	/**
+	 * Names of the skills the subagent was given, recorded when its agent declares a `skills` allowlist; cold revival
+	 * restores exactly these instead of rediscovering every skill. Absent when the agent declares none.
+	 */
+	skills?: string[];
+	/** Names in {@link skills} the subagent kept out of its `<skills>` listing; revival keeps them unlisted. */
+	hiddenSkills?: string[];
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
@@ -416,6 +497,18 @@ export interface SessionInitEntry extends SessionEntryBase {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/**
+	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
+	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
+	 */
+	parentToolCallId?: string;
+}
+
+/** Session init entry - captures initial context for subagent sessions (debugging/replay). */
+export interface SessionInitEntry extends SessionEntryBase, Omit<PersistedSessionInit, "systemPrompt"> {
+	type: "session_init";
+	/** System prompt blocks exactly as sent to the model; files written before blocks were kept store one joined string. */
+	systemPrompt: string[] | string;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
@@ -458,6 +551,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| CustomEntry

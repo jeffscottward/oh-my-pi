@@ -90,8 +90,8 @@ export function transcriptFocus(root: UiNode): UiNode {
 	return editor === root ? layerContent(root) : editor;
 }
 
-/** Tern's rewind page: the replayed turns are its `main`, the bar (the last child) docks under them. */
-export const REWIND_PAGE: PageProps = { role: "omp.rewind", dock: 1 };
+/** Tern's rewind page: the replayed turns are its `main`; the branch map and the bar (the last child) dock under them. */
+export const REWIND_PAGE: PageProps = { role: "omp.rewind", dock: 2 };
 
 /** The bar a page layer docks (its last child), else the layer. */
 export function layerDock(root: UiNode): UiNode {
@@ -101,15 +101,4 @@ export function layerDock(root: UiNode): UiNode {
 /** The screen an overlay layer holds (its first child), else the layer. */
 export function layerContent(root: UiNode): UiNode {
 	return root.children()[0] ?? root;
-}
-
-/** Whether `node` sits under `root` (a node inside a dialog's tree). */
-export function isWithin(node: UiNode, root: UiNode): boolean {
-	const stack = [...root.children()];
-	while (stack.length > 0) {
-		const next = stack.pop()!;
-		if (next === node) return true;
-		stack.push(...next.children());
-	}
-	return false;
 }

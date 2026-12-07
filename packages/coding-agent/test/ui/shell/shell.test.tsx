@@ -1,10 +1,28 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, it } from "bun:test";
-import { createRoot, effect, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { Overlays, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as tui from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
+
+/** A transcript attached to a host whose `retired` set marks blocks already in scrollback. */
+function attachedTranscript() {
+	const transcript = new Transcript();
+	const retired = new Set<UiNode>();
+	let replays = 0;
+	transcript.attach({
+		retired: node => retired.has(node),
+		contentInHistory: () => false,
+		replayHistory: () => replays++,
+		redescribe: () => {},
+	});
+	return { transcript, retired, replays: () => replays };
+}
 
 describe("Transcript", () => {
 	it("wraps runs of compact blocks for Tern and packs them in the terminal", () => {
@@ -73,38 +91,22 @@ describe("Transcript", () => {
 	});
 
 	it("rebuilds scrollback once when removed blocks had rows there", () => {
-		const transcript = new Transcript();
-		const retired = new Set<UiNode>();
-		let replays = 0;
-		transcript.attach({
-			retired: node => retired.has(node),
-			contentInHistory: () => false,
-			replayHistory: () => replays++,
-			redescribe: () => {},
-		});
+		const { transcript, retired, replays } = attachedTranscript();
 		const blocks = ["a", "b", "c"].map(t => transcript.append(() => <text text={t} />));
 		retired.add(blocks[1]!.node);
 
 		expect(transcript.truncate(blocks[2]!)).toBe(true);
-		expect(replays).toBe(0);
+		expect(replays()).toBe(0);
 		expect(transcript.truncate(blocks[0]!, { replay: false })).toBe(false);
 		expect(transcript.length).toBe(2);
 		expect(transcript.truncate(blocks[0]!)).toBe(true);
-		expect(replays).toBe(1);
+		expect(replays()).toBe(1);
 		expect(transcript.length).toBe(0);
 		expect(blocks[0]!.node.disposed).toBe(true);
 	});
 
 	it("retains the kept blocks in one update of the region and replays scrollback once", () => {
-		const transcript = new Transcript();
-		const retired = new Set<UiNode>();
-		let replays = 0;
-		transcript.attach({
-			retired: node => retired.has(node),
-			contentInHistory: () => false,
-			replayHistory: () => replays++,
-			redescribe: () => {},
-		});
+		const { transcript, retired, replays } = attachedTranscript();
 		const blocks = ["a", "b", "c", "d", "e"].map(t => transcript.append(() => <text text={t} />));
 		retired.add(blocks[0]!.node);
 		retired.add(blocks[2]!.node);
@@ -120,11 +122,11 @@ describe("Transcript", () => {
 			retired.add(blocks[1]!.node);
 			transcript.retain(new Set([blocks[1]!, blocks[4]!]));
 			expect(seen).toEqual([5, 2]);
-			expect(replays).toBe(1);
+			expect(replays()).toBe(1);
 			dispose();
 		});
 		expect(transcript.blocks()).toEqual([blocks[1]!, blocks[4]!]);
-		expect(replays).toBe(1);
+		expect(replays()).toBe(1);
 		expect([0, 2, 3].map(i => blocks[i]!.node.disposed)).toEqual([true, true, true]);
 		expect(blocks[1]!.node.disposed).toBe(false);
 	});
@@ -174,5 +176,108 @@ describe("Overlays", () => {
 		toast.close();
 		toast.close();
 		expect(closed).toBe(1);
+	});
+});
+
+describe("Shell", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	async function flushMicrotasks(): Promise<void> {
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+	}
+
+	it("a stop issued while the host is starting settles only once that host is handed back", async () => {
+		const starting = Promise.withResolvers<Host>();
+		const handedBack = Promise.withResolvers<void>();
+		const stopHost = vi.fn(() => handedBack.promise);
+		vi.spyOn(tui, "startHost").mockReturnValue(starting.promise);
+		const shell = new Shell();
+		const started = shell.start({ theme: currentTheme, native: false });
+		let stopped = false;
+		const stopping = shell.stop().then(() => {
+			stopped = true;
+		});
+
+		starting.resolve({ stop: stopHost } as unknown as Host);
+		await flushMicrotasks();
+		expect(stopHost).toHaveBeenCalledTimes(1);
+		expect(stopped).toBe(false);
+
+		handedBack.resolve();
+		await Promise.all([started, stopping]);
+		expect(shell.host).toBeUndefined();
+	});
+
+	/** A memory terminal whose final flush resolves only when `flush` (if set) does. */
+	function heldTerminal(): { driver: TerminalDriverOptions; flush: { current?: () => Promise<void> } } {
+		const term = memoryTerminal({ columns: 80, rows: 24 });
+		const flush: { current?: () => Promise<void> } = {};
+		const driver: TerminalDriverOptions = {
+			...term.options,
+			sink: {
+				write: data => term.options.sink!.write(data),
+				flush: () => flush.current?.() ?? Promise.resolve(),
+			},
+		};
+		return { driver, flush };
+	}
+
+	it("a stop issued while a start waits on the previous hand-back stops the new host", async () => {
+		const { driver, flush } = heldTerminal();
+		const shell = new Shell();
+		await shell.start({ theme: currentTheme, native: false, driver });
+
+		const held = Promise.withResolvers<void>();
+		flush.current = () => held.promise;
+		const first = shell.stop();
+		const restarted = shell.start({ theme: currentTheme, native: false, driver });
+		const stopped = shell.stop();
+		flush.current = undefined;
+		held.resolve();
+		await Promise.all([first, restarted, stopped]);
+
+		expect(shell.host).toBeUndefined();
+	});
+
+	it("starts a new host after a hand-back that failed", async () => {
+		const { driver, flush } = heldTerminal();
+		const shell = new Shell();
+		await shell.start({ theme: currentTheme, native: false, driver });
+
+		flush.current = () => {
+			flush.current = undefined;
+			return Promise.reject(new Error("EPIPE"));
+		};
+		const stopped = shell.stop();
+		const restarted = shell.start({ theme: currentTheme, native: false, driver });
+		await expect(stopped).rejects.toThrow("EPIPE");
+		await restarted;
+
+		expect(shell.host).toBeDefined();
+		await shell.stop();
+	});
+
+	it("waits for a terminal hand-back that is already in progress", async () => {
+		const { driver, flush } = heldTerminal();
+		const shell = new Shell();
+		await shell.start({ theme: currentTheme, native: false, driver });
+
+		const held = Promise.withResolvers<void>();
+		flush.current = () => held.promise;
+		const settled: string[] = [];
+		void shell.stop();
+		const stopped = shell.stop().then(() => settled.push("stop"));
+		const restarted = shell.start({ theme: currentTheme, native: false, driver }).then(() => settled.push("start"));
+		await flushMicrotasks();
+		expect(settled).toEqual([]);
+
+		flush.current = undefined;
+		held.resolve();
+		await Promise.all([stopped, restarted]);
+		expect(settled).toEqual(["stop", "start"]);
+
+		await shell.stop();
 	});
 });

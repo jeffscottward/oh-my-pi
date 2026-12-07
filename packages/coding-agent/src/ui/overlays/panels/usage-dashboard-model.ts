@@ -14,6 +14,7 @@ import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays
 import { formatProviderName } from "../../../modes/view-model/chrome/format";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
 	summarizeUsageResetCredits,
@@ -176,7 +177,7 @@ export function buildProviderCards(
 	unavailable: readonly UnavailableUsageAccount[] = [],
 ): ProviderCard[] {
 	const byProvider = new Map<string, UsageReport[]>();
-	for (const report of collapseSharedUsageReports([...reports])) {
+	for (const report of bindExhaustedUsageWindows(collapseSharedUsageReports([...reports]))) {
 		let list = byProvider.get(report.provider);
 		if (!list) byProvider.set(report.provider, (list = []));
 		list.push(report);
@@ -217,13 +218,9 @@ export function buildProviderCards(
 			[...declared].sort((a, b) => (b.fraction ?? -1) - (a.fraction ?? -1)).slice(0, CARD_MAX_WINDOWS),
 		);
 		const ordered = [...declared.filter(row => leading.has(row)), ...declared.filter(row => !leading.has(row))];
-		const windows: QuotaRow[] = ordered.map(row => ({
-			label: row.label,
-			windowTag: ordered.some(other => other !== row && other.label === row.label) ? row.tag : undefined,
-			fraction: row.fraction,
-			status: row.status,
-			resetMs: row.resetMs,
-			amount: row.amount,
+		const windows: QuotaRow[] = ordered.map(({ tag, ...row }, i) => ({
+			...row,
+			windowTag: ordered.some((other, j) => j !== i && other.label === row.label) ? tag : undefined,
 		}));
 		const resetCredits = resetCreditsOf(providerReports, nowMs);
 		const daybreak = providerReports.flatMap((report, index) =>
@@ -457,8 +454,8 @@ export class UsageDashboardModel {
 	/** Bumped on every change either face shows. */
 	readonly rev = signal(0);
 	data: UsageDashboardData;
-	cards: ProviderCard[];
-	nowMs: number;
+	cards!: ProviderCard[];
+	nowMs!: number;
 	view: UsageView = "overview";
 	/** Terminal scroll of the body (clamped by the painter per width). */
 	scroll = 0;
@@ -479,9 +476,15 @@ export class UsageDashboardModel {
 
 	constructor(readonly options: UsageDashboardOptions) {
 		this.data = { reports: options.reports, unavailableAccounts: options.unavailableAccounts };
-		this.nowMs = this.now();
-		this.cards = buildProviderCards(this.data.reports, this.nowMs, this.data.unavailableAccounts);
+		this.#setData(this.data);
 		this.loaded = this.#load();
+	}
+
+	#setData(data: UsageDashboardData): void {
+		this.data = data;
+		this.nowMs = this.now();
+		this.cards = buildProviderCards(data.reports, this.nowMs, data.unavailableAccounts);
+		this.#detail = null;
 	}
 
 	now(): number {
@@ -547,12 +550,7 @@ export class UsageDashboardModel {
 		try {
 			const data = await refresh();
 			if (this.#closed) return;
-			if (data) {
-				this.data = data;
-				this.nowMs = this.now();
-				this.cards = buildProviderCards(data.reports, this.nowMs, data.unavailableAccounts);
-				this.#detail = null;
-			}
+			if (data) this.#setData(data);
 		} catch (error) {
 			this.refreshError = error instanceof Error ? error.message : String(error);
 		} finally {
@@ -576,43 +574,16 @@ export class UsageDashboardModel {
 
 	/** Terminal keys; true when handled. */
 	key(id: string): boolean {
-		switch (listKeyId(id)) {
-			case "escape":
-			case "q":
-				this.back();
-				return true;
-			case "r":
-				void this.refresh();
-				return true;
-			case "tab":
-				this.setView(this.view === "overview" ? "detail" : "overview");
-				return true;
-			case "enter":
-			case "d":
-				if (this.view !== "overview") return false;
-				this.setView("detail");
-				return true;
-			case "up":
-				this.scrollBy(-1);
-				return true;
-			case "down":
-				this.scrollBy(1);
-				return true;
-			case "pageUp":
-				this.scrollBy(-this.viewportRows);
-				return true;
-			case "pageDown":
-				this.scrollBy(this.viewportRows);
-				return true;
-			case "home":
-				this.scroll = 0;
-				this.touch();
-				return true;
-			case "end":
-				this.scrollBy(Number.MAX_SAFE_INTEGER);
-				return true;
-			default:
-				return false;
-		}
+		const key = listKeyId(id);
+		const rows = this.viewportRows;
+		const scroll: Record<string, number> = { up: -1, down: 1, pageUp: -rows, pageDown: rows, home: -Infinity };
+		if (Object.hasOwn(scroll, key)) this.scrollBy(scroll[key]!);
+		else if (key === "end") this.scrollBy(Number.MAX_SAFE_INTEGER);
+		else if (key === "escape" || key === "q") this.back();
+		else if (key === "r") void this.refresh();
+		else if (key === "tab") this.setView(this.view === "overview" ? "detail" : "overview");
+		else if ((key === "enter" || key === "d") && this.view === "overview") this.setView("detail");
+		else return false;
+		return true;
 	}
 }

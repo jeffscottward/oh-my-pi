@@ -55,9 +55,9 @@ describe("InteractiveMode live settings", () => {
 		term = createModeTerminal();
 		await term.start();
 		const driver = term.frame.shell.host!.driver;
-		const identity = driver.identity;
+		const capabilities = driver.capabilities;
 		let glyphs = false;
-		Object.defineProperty(driver, "identity", { configurable: true, get: () => ({ ...identity, glyphs }) });
+		Object.defineProperty(driver, "capabilities", { configurable: true, get: () => ({ ...capabilities, glyphs }) });
 		const listeners: (() => void)[] = [];
 		vi.spyOn(driver, "onCapabilities").mockImplementation(listener => {
 			const notify = () => listener(driver.capabilities);
@@ -130,17 +130,17 @@ describe("InteractiveMode live settings", () => {
 		}
 	});
 
-	it("keeps an explicitly configured unicode status bar after Glyph Protocol confirmation", async () => {
-		cfgSymbolPreset.set(session.settings, "unicode");
-		await themeService.setSymbolPreset("unicode");
-		reportGlyphProtocol(true);
-		expect(themeService.getThemePreferences().symbolPreset).toBe("unicode");
-		expect(currentTheme().symbols.preset).toBe("unicode");
-	});
-
-	it("upgrades an unconfigured unicode status bar after Glyph Protocol confirmation", async () => {
-		await themeService.setSymbolPreset("unicode");
-		reportGlyphProtocol(true);
-		expect(themeService.getThemePreferences().symbolPreset).toBe("nerd");
-	});
+	it.each([
+		[true, "unicode"],
+		[false, "nerd"],
+	] as const)(
+		"honors explicit symbol preference after Glyph Protocol confirmation (%s)",
+		async (explicit, expected) => {
+			if (explicit) cfgSymbolPreset.set(session.settings, "unicode");
+			await themeService.setSymbolPreset("unicode");
+			reportGlyphProtocol(true);
+			expect(themeService.getThemePreferences().symbolPreset).toBe(expected);
+			if (explicit) expect(currentTheme().symbols.preset).toBe("unicode");
+		},
+	);
 });

@@ -164,11 +164,13 @@ When no tool metadata is supplied, the prompt builder uses the presence of `read
 
 `hide: true` does not disable the skill. Hidden skills are still loaded and remain reachable through `skill://<name>` and `/skill:<name>` when skill commands are enabled.
 
-Task tool subagents receive the session's discovered/provided skills list via normal session creation; there is no per-task skill pinning override.
+Task tool subagents receive the session's discovered/provided skills list via normal session creation, filtered by the agent definition's `skills` allowlist if it declares one (see [Task agent discovery](./task-agent-discovery.md#agent-definition-shape)); there is no per-task skill pinning override.
 
 ### Interactive `/skill:<name>` commands
 
 If `skills.enableSkillCommands` is true, interactive mode registers one slash command per discovered skill.
+
+A CLI prompt that starts with one (`omp "/skill:implement fix the bug"`, also with `-p`) runs the skill the same way. Only the positional prompt selects a skill: piped stdin and `@file` text are passed to the skill as context, and a `/skill:` token inside them is never invoked.
 
 `/skill:<name> [args]` behavior:
 

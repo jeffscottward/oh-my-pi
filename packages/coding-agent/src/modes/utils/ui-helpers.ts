@@ -1,13 +1,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
+import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
+import type { QueueSnapshot } from "../../session/agent-session-types";
+import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -38,6 +43,7 @@ import {
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
@@ -70,6 +76,7 @@ import {
 	materializeImageReferenceLinks,
 	materializeImageReferenceLinksSync,
 } from "../view-model/prompt/image-references";
+import { stripDraftPrefix } from "../view-model/prompt/queue-input";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
 import { displaceableBy } from "./displaceable";
@@ -91,6 +98,7 @@ export type ReplayTarget = Pick<
 	| "presentAssistant"
 	| "presentMessage"
 	| "presentToolCall"
+	| "presentFileChanges"
 	| "presentReadGroup"
 	| "presentExecRun"
 > & {
@@ -133,11 +141,6 @@ function waitForImmediate(): Promise<void> {
 	return promise;
 }
 
-type QueuedMessages = {
-	steering: string[];
-	followUp: string[];
-	liveSteered: number;
-};
 type AddMessageOptions = {
 	imageLinks?: readonly (string | undefined)[];
 	live?: boolean;
@@ -452,6 +455,8 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
+		// When each replayed call began running: with its result's time it dates the card's run, as live.
+		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -463,6 +468,8 @@ export class UiHelpers {
 		};
 		const readToolCallArgs = new Map<string, Record<string, unknown>>();
 		const readToolCallAssistants = new Map<string, AssistantView>();
+		// Calls shown with their turn's error: one that ran inside the stream (Cursor) can still have a real result.
+		const erroredCalls = new Map<string, PendingTool>();
 		// Defer per-turn metrics until the turn's tool results have materialized.
 		// Read-only invisible turns attach the metrics to their shared compact
 		// group; every other turn keeps the standalone row below its tool blocks.
@@ -615,6 +622,8 @@ export class UiHelpers {
 								false,
 								content.id,
 							);
+							erroredCalls.set(content.id, group);
+							readToolCallAssistants.set(content.id, assistant);
 						} else if (afterToolSegment) {
 							const group = ensureReadGroup();
 							group.updateArgs(content.arguments, content.id, message.timestamp);
@@ -661,6 +670,7 @@ export class UiHelpers {
 							false,
 							content.id,
 						);
+						erroredCalls.set(content.id, pending);
 					} else {
 						ctx.pendingTools.set(content.id, pending);
 					}
@@ -694,6 +704,10 @@ export class UiHelpers {
 					: undefined;
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
+				const errored = erroredCalls.get(message.toolCallId);
+				// The placeholder for a call that never ran keeps the turn's error.
+				if (errored && isSyntheticToolResultMessage(message)) continue;
+				if (errored) ctx.pendingTools.set(message.toolCallId, errored);
 				const pendingRead = ctx.pendingTools.get(message.toolCallId);
 				// Mirror the call side: resolve the wire toolName through the registry
 				// so aliased results route under the canonical name their call used.
@@ -758,7 +772,11 @@ export class UiHelpers {
 					} else if (frame && isBackground) {
 						pending.updateResult(frame, partial, message.toolCallId);
 					} else {
-						pending.updateResult(message, partial, message.toolCallId);
+						// History dates the run, from its persisted start to its result (a call shown with its
+						// turn's error settled when it was drawn).
+						const startedAt = errored ? undefined : toolStarts.get(message.toolCallId);
+						if (startedAt !== undefined) pending.setExecutionStarted(message.toolCallId, startedAt);
+						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
 						pending.parkAsBackground();
@@ -780,6 +798,7 @@ export class UiHelpers {
 				for (const reply of toolResultReplies(message.details)) {
 					ctx.presentAssistant(replyDisplayMessage(reply));
 				}
+				ctx.presentFileChanges(message.toolCallId, message.toolName, message.details, message.timestamp);
 			} else {
 				sealReadGroup();
 				// A user prompt closes the displacement window, same as the live path.
@@ -844,7 +863,10 @@ export class UiHelpers {
 		// A replica shows history only.
 		const tip = replica || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {
-			const [recap] = listSessionRecaps({ sessionIds: [sessionManager.getSessionId()], limit: 1 });
+			const [recap] = listSessionRecaps(
+				{ sessionIds: [sessionManager.getSessionId()], limit: 1 },
+				sessionManager.getRecapJournalPath?.(),
+			);
 			// `createdAt` has second precision; a recap lands at least a second after the turn it follows.
 			if (recap && recap.createdAt * 1000 > Date.parse(tip.timestamp)) {
 				const text = previewLine(recap.recap, TRUNCATE_LENGTHS.RECAP);
@@ -864,7 +886,8 @@ export class UiHelpers {
 		if (ctx.viewSession.isStreaming) {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
 				pending.setArgsComplete(toolCallId);
-				if (ctx.eventController?.hasToolExecutionStarted(toolCallId)) pending.setExecutionStarted(toolCallId);
+				if (ctx.eventController?.hasToolExecutionStarted(toolCallId))
+					pending.setExecutionStarted(toolCallId, toolStarts.get(toolCallId));
 			}
 		} else {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
@@ -945,18 +968,6 @@ export class UiHelpers {
 			});
 		this.#replayTail = run.catch(() => {});
 		return run;
-	}
-
-	/**
-	 * Make a transcript replay still in flight rebuild its blocks with the current extension text
-	 * renderers and link schemes before it commits. Returns whether a replay was in flight; the
-	 * caller then leaves the redraw to it.
-	 */
-	restartTranscriptReplay(): boolean {
-		if (this.#replaysInFlight === 0) return false;
-		this.#textRendererSetVersion++;
-		this.#textRendererSetChangedDuringReplay = true;
-		return true;
 	}
 
 	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
@@ -1043,16 +1054,6 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
-
-			// Show compaction info if session was compacted.
-			let compactionCount = 0;
-			for (const entry of ctx.viewSession.sessionManager.getEntries()) {
-				if (entry.type === "compaction") compactionCount++;
-			}
-			if (compactionCount > 0) {
-				const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-				ctx.showStatus(`Session compacted ${times}`);
-			}
 		} finally {
 			if (!committed) {
 				transcript.abort();
@@ -1094,7 +1095,7 @@ export class UiHelpers {
 				rows: [
 					{
 						parts: [{ text, color: "dim" }],
-						native: { tone: "info", icon: `provider:${model.provider}`, message: [{ t: text, s: "dim" }] },
+						native: { tone: "info", icon: logoIcon(model.provider), message: [{ t: text, s: "dim" }] },
 					},
 				],
 			}),
@@ -1116,40 +1117,45 @@ export class UiHelpers {
 
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
 	updatePendingMessagesDisplay(): void {
-		const queuedMessages = this.ctx.viewSession.getQueuedMessages() as QueuedMessages;
-		const steeringMessages = [...queuedMessages.steering];
-		const followUpMessages = [...queuedMessages.followUp];
+		const queued: QueueSnapshot = this.ctx.viewSession.getQueuedMessages();
+		const steering = queued.richText?.steering ?? queued.steering.map(text => legacyTextToRichText(text));
+		const followUp = queued.richText?.followUp ?? queued.followUp.map(text => legacyTextToRichText(text));
+		let steeringMessages: RichText[] | undefined;
+		let followUpMessages: RichText[] | undefined;
 		if (!this.ctx.focusedAgentId) {
-			if (this.ctx.yieldCompaction) followUpMessages.push(this.ctx.yieldCompaction.text);
-			for (const entry of this.ctx.compactionQueuedMessages as CompactionQueuedMessage[]) {
-				if (entry.mode === "steer") steeringMessages.push(entry.text);
-				else followUpMessages.push(entry.text);
+			if (this.ctx.yieldCompaction) followUpMessages = [...followUp, this.ctx.yieldCompaction.text];
+			for (const entry of this.ctx.compactionQueuedMessages) {
+				const richText = entry.richText ?? entry.text;
+				if (entry.mode === "steer") (steeringMessages ??= [...steering]).push(richText);
+				else (followUpMessages ??= [...followUp]).push(richText);
 			}
 		}
 		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
 		queue.onEdit = () => this.ctx.handleDequeue();
-		queue.groups.set(
-			[
-				{ label: "Steering", messages: steeringMessages },
-				{ label: "After yield", messages: followUpMessages },
-			].filter(group => group.messages.length > 0),
-		);
+		const groups: QueuedMessageGroup[] = [
+			{ kind: "steering", messages: steeringMessages ?? steering },
+			{ kind: "follow-up", messages: followUpMessages ?? followUp },
+		];
+		queue.groups.set(groups.filter(group => group.messages.length > 0));
 	}
 
 	queueCompactionMessage(
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
 	): void {
-		const queuedImages = images && images.length > 0 ? images : undefined;
-		this.ctx.compactionQueuedMessages.push({ text, mode, images: queuedImages } as CompactionQueuedMessage);
-		if (options?.preserveDraft) this.ctx.composer.addToHistory(text);
-		else {
-			this.ctx.composer.addToHistory(text);
-			this.ctx.composer.clearDraft({ recall: false });
-		}
+		const queuedImages = images?.length ? images : undefined;
+		const richText = options?.richText;
+		this.ctx.compactionQueuedMessages.push({
+			text: richText === undefined ? text : richTextToPlainCopy(richText),
+			mode,
+			images: queuedImages,
+			...(richText === undefined ? {} : { richText }),
+		});
+		this.ctx.composer.addToHistory(text, richText);
+		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
 			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
@@ -1170,9 +1176,11 @@ export class UiHelpers {
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
-		const builtin = await executeBuiltinSlashCommand(message.text, {
+		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
+		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
-			input: message.images ? { images: message.images } : undefined,
+			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+			draftDetached: true,
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
@@ -1182,34 +1190,39 @@ export class UiHelpers {
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
+				richText: text.endsWith(builtin)
+					? stripDraftPrefix(message.richText, text.length - builtin.length)
+					: undefined,
 				onPromptQueued: onQueued,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
 		if (
-			await invokeSkillCommandFromText(this.ctx, message.text, message.mode, {
+			await invokeSkillCommandFromText(this.ctx, text, message.mode, {
 				propagateErrors: true,
 				queueOnly: true,
 				images: message.images,
+				richText: message.richText,
 				onPromptQueued: onQueued,
 			})
 		) {
 			return;
 		}
-		if (this.ctx.isKnownSlashCommand(message.text)) {
+		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(message.text);
+			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
+		const options = { onPromptQueued: onQueued, richText: message.richText };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
 				message.mode === "followUp"
-					? this.ctx.session.followUp(message.text, message.images, { onPromptQueued: onQueued })
-					: this.ctx.session.steer(message.text, message.images, { onPromptQueued: onQueued }),
-			{ imageCount: message.images?.length ?? 0 },
+					? this.ctx.session.followUp(message.text, message.images, options)
+					: this.ctx.session.steer(message.text, message.images, options),
+			{ imageCount: message.images?.length ?? 0, richText: message.richText },
 		);
 	}
 
@@ -1301,7 +1314,8 @@ export class UiHelpers {
 
 			let firstPromptIndex = -1;
 			for (let i = 0; i < queuedMessages.length; i++) {
-				if (!this.ctx.isKnownSlashCommand(queuedMessages[i].text)) {
+				const message = queuedMessages[i];
+				if (!this.ctx.isKnownSlashCommand(message.richText ? richTextToLlmText(message.richText) : message.text)) {
 					firstPromptIndex = i;
 					break;
 				}
@@ -1376,26 +1390,37 @@ export class UiHelpers {
 			// recordLocalSubmission and dispose manually in the catch. Skill prompts
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
-			let promptPromise: Promise<unknown>;
-			if (isKnownSkillCommand(this.ctx, first.text)) {
-				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
-				promptPromise = built
-					? this.ctx.session
-							.promptCustomMessage(built.message, {
-								...built.options,
-								onPromptQueued: onFirstQueued,
-								onPromptAdmitted: onFirstAdmitted,
-							})
-							.then(sent => {
-								if (sent === false) onFirstDropped();
-							}, onFirstFailed)
-					: Promise.resolve();
+			if (isKnownSkillCommand(this.ctx, first.text, first.richText)) {
+				const built = await buildSkillCommandPrompt(
+					this.ctx,
+					first.text,
+					first.mode,
+					first.images,
+					undefined,
+					first.richText,
+				);
+				if (built) {
+					this.ctx.session
+						.promptCustomMessage(built.message, {
+							...built.options,
+							onPromptQueued: onFirstQueued,
+							onPromptAdmitted: onFirstAdmitted,
+						})
+						.then(sent => {
+							if (sent === false) onFirstDropped();
+						}, onFirstFailed);
+				}
 			} else {
-				const disposeFirstPrompt = this.ctx.recordLocalSubmission(first.text, first.images?.length ?? 0);
-				promptPromise = this.ctx.session
+				const disposeFirstPrompt = this.ctx.recordLocalSubmission(
+					first.text,
+					first.images?.length ?? 0,
+					first.richText,
+				);
+				this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
+						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
 					})
@@ -1418,7 +1443,6 @@ export class UiHelpers {
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
-			void promptPromise;
 		} catch (error) {
 			restoreQueue(error);
 		}

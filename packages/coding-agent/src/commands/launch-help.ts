@@ -1,7 +1,7 @@
 import { Args, type CommandMetadata, Flags } from "@oh-my-pi/pi-utils/cli";
 import { APP_NAME } from "@oh-my-pi/pi-utils/dirs";
 import { formatKey, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
-import { CLI_THINKING_LEVELS } from "../thinking/levels";
+import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
 import { PREPAINT_MODES } from "../cli/prepaint";
 
@@ -46,9 +46,12 @@ export const launchHelp = {
 		"api-key": Flags.string({ description: "API key (defaults to env vars)" }),
 		"system-prompt": Flags.string({ description: "System prompt (default: coding assistant prompt)" }),
 		"system-prompt-template": Flags.string({
-			description: "Handlebars system prompt template (mutually exclusive with --system-prompt)",
+			description: "System prompt template (mutually exclusive with --system-prompt)",
 		}),
 		"append-system-prompt": Flags.string({ description: "Append text or file contents to the system prompt" }),
+		"agent-name": Flags.string({
+			description: 'Agent name matched by rule `agents` scoping (default "main"); changes nothing else',
+		}),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
 		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
@@ -75,6 +78,9 @@ export const launchHelp = {
 		"from-claude": Flags.boolean({ description: "Import a Claude Code session into OMP" }),
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
+		"session-id": Flags.string({
+			description: "Open the session with this ID (a lowercase UUID), or start one under it",
+		}),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
 		models: Flags.string({
 			description: `Comma-separated model patterns for ${formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() })} cycling`,
@@ -127,6 +133,13 @@ export const launchHelp = {
 		}),
 		"no-skills": Flags.boolean({ description: "Disable skills discovery and loading" }),
 		skills: Flags.string({ description: "Comma-separated glob patterns to filter skills (e.g., git-*,docker)" }),
+		skill: Flags.string({
+			description: "Load a skill file or directory outside discovery (repeatable; loads under --no-skills)",
+			multiple: true,
+		}),
+		"only-mcp": Flags.string({
+			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
+		}),
 		"no-rules": Flags.boolean({ description: "Disable rules discovery and loading" }),
 		"no-context-files": Flags.boolean({ description: "Disable context files (AGENTS.md, CLAUDE.md, ...)" }),
 		export: Flags.string({ description: "Export session file to HTML and exit" }),

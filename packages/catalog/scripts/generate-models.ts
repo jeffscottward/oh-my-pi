@@ -42,7 +42,7 @@ import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
 	NANO_GPT_THINKING_SUFFIX_RE,
-	openCodeGoBaseUrlForApi,
+	openCodeProviderBaseUrlForApi,
 	projectOpenAIProReasoningAliases,
 	stripFireworksDeepSeekThinkingToggle,
 } from "../src/provider-models/openai-compat";
@@ -52,6 +52,7 @@ import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
 import {
 	applyCanonicalLimitFallback,
+	applyCatalogScores,
 	applyGeneratedModelPolicies,
 	applyOllamaCloudOutputCap,
 	applyPricingPeerFallback,
@@ -89,7 +90,15 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * runtime discovery is authoritative per credential (mirrors the GitLab Duo
  * fallback-only policy below).
  */
-const CREDENTIAL_SCOPED_PROVIDERS = new Set(["arkanecloud", "devin", "sambanova", "otari", "modal", "refuseless"]);
+const CREDENTIAL_SCOPED_PROVIDERS = new Set([
+	"arkanecloud",
+	"devin",
+	"sambanova",
+	"otari",
+	"modal",
+	"refuseless",
+	"verda",
+]);
 /**
  * Providers whose authored seed is the complete documented fallback
  * catalog: their previous-snapshot rows are never resurrected, so an id
@@ -660,11 +669,11 @@ async function generateModels(selectedProvider?: string) {
 	allModels = applyKimiCodeMaxTokens(allModels);
 	allModels = applyFireworksDeepSeekReasoningShape(allModels);
 	// Previous-snapshot fallbacks keep their old baseUrl; re-base every OpenCode
-	// Go row so retained rows follow gateway endpoint moves (#15722). System One
-	// judge rows are not served by the Go gateway; they keep their seeded endpoint.
+	// Go and Console row so retained rows follow gateway endpoint moves (#15722,
+	// Zen → Console `/inference`). System One judge rows keep their seeded endpoint.
 	allModels = allModels.map(model =>
-		model.provider === "opencode-go" && model.api !== "typesafe"
-			? { ...model, baseUrl: openCodeGoBaseUrlForApi(model.api) }
+		(model.provider === "opencode-go" || model.provider === "opencode-zen") && model.api !== "typesafe"
+			? { ...model, baseUrl: openCodeProviderBaseUrlForApi(model.provider, model.api) }
 			: model,
 	);
 	// Normalize display names: gateway author prefixes ("OpenAI: …"), alias
@@ -732,10 +741,22 @@ async function generateModels(selectedProvider?: string) {
 		? {}
 		: { ...prevModelsJson };
 	if (selectedProvider !== undefined) delete MODELS[selectedProvider];
+	const regenerated: Model<Api>[] = [];
 	for (const [provider, models] of Object.entries(modelSpecs)) {
 		if (selectedProvider !== undefined && provider !== selectedProvider) continue;
 		MODELS[provider] = Object.fromEntries(
-			Object.entries(sortObj(models)).map(([id, model]) => [id, buildGeneratedModel(model)]),
+			Object.entries(sortObj(models)).map(([id, spec]) => {
+				const model = buildGeneratedModel(spec);
+				regenerated.push(model);
+				return [id, model];
+			}),
+		);
+	}
+	// Without the catalog (fetch failed) rows keep the scores they came with rather than lose all.
+	if (modelsDevModels.length > 0) {
+		applyCatalogScores(
+			regenerated,
+			modelsDevModels.map(spec => buildModel(spec)),
 		);
 	}
 

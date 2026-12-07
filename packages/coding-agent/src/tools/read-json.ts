@@ -417,7 +417,7 @@ export async function resolveJsonReadPath(
 	const selector = parseJsonSelector(target.queryString);
 	if (!selector) return null;
 
-	const absolutePath = resolveReadPath(target.jsonPath, session.cwd);
+	const absolutePath = await resolveReadPath(target.jsonPath, session.cwd);
 	// A `.json`/`.jsonl`/`.ndjson` name always admits; any other name (a backup, an
 	// extensionless file) admits only when it opens like JSON, so `?q=` on a video,
 	// SVG, PDF or raster image keeps its vision-question route.
@@ -457,6 +457,7 @@ export async function readJson(
 	resolvedJsonPath: ResolvedJsonReadPath | ResolvedJsonReadResource,
 	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 
@@ -487,6 +488,7 @@ export async function readJson(
 				sourcePath: file?.absolutePath,
 				sourceInternal: resource?.url,
 				entityLabel: "JSON query output",
+				programmatic,
 				immutable: true,
 			});
 		}

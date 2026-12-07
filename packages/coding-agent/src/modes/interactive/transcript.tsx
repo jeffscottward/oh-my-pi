@@ -32,10 +32,13 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
+	TranscriptBlock as PresentedTranscriptBlock,
+	TranscriptEvent,
 	TranscriptPresentation,
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
+import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
@@ -59,6 +62,7 @@ import type { ToolCommandMounted } from "../../ui/tools/tool-command";
 import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/shell";
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
+import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -69,9 +73,13 @@ import {
 	thinkingTail,
 	type ToolResultMedia,
 } from "../../ui/transcript/messages/assistant-message";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { fileChangeCalls } from "../../session/transcript/file-change-calls";
+import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
 	AssistantView,
@@ -119,6 +127,8 @@ export interface PresenterHost {
 	 */
 	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
 	readonly viewSession: AgentViewSession;
+	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	readonly display: DisplayFlags;
 	/** The `pendingShell` slot's runs. */
 	readonly pendingShellRuns: ViewList;
@@ -128,6 +138,8 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
+	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
 	readonly messages: MessageFaceEnv;
 }
@@ -162,10 +174,48 @@ export class TranscriptPresenter {
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#reactionTarget: Signal<string | undefined> | undefined;
+	#wireRefsCache:
+		| {
+				messages: readonly AgentMessage[];
+				messageCount: number;
+				mentionCount: number;
+				resolver: WireReferenceResolver;
+		  }
+		| undefined;
+
+	#wireRefs = (): WireReferenceResolver => {
+		const session = this.#host.viewSession;
+		const messages = session.messages;
+		const mentions = isLocalAgentSession(session) ? session.modelMentions : [];
+		const cached = this.#wireRefsCache;
+		if (
+			cached &&
+			cached.messages === messages &&
+			cached.messageCount === messages.length &&
+			cached.mentionCount === mentions.length
+		) {
+			return cached.resolver;
+		}
+		const resolver = buildWireReferenceResolver(messages, mentions);
+		this.#wireRefsCache = {
+			messages,
+			messageCount: messages.length,
+			mentionCount: mentions.length,
+			resolver,
+		};
+		return resolver;
+	};
 
 	constructor(host: PresenterHost) {
 		this.#host = host;
 	}
+
+	readonly #obfuscator = (): SecretObfuscator | undefined => {
+		const host = this.#host;
+		if (host.obfuscator) return host.obfuscator();
+		const session = host.viewSession;
+		return isLocalAgentSession(session) ? session.obfuscator : undefined;
+	};
 
 	/** Install the extension transcript presenters; true when the set changed. */
 	setPresenters(presenters: readonly PresenterFn[]): boolean {
@@ -296,6 +346,8 @@ export class TranscriptPresenter {
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
+			obfuscator: this.#obfuscator,
+			wireRefs: this.#wireRefs,
 			transient: signals.transient,
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,
@@ -319,6 +371,7 @@ export class TranscriptPresenter {
 			turnUsage: signals.turnUsage,
 			rewound: signals.rewound,
 			thinkingRate,
+			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
 			textRenderers: () => {
 				this.#rendererRevision();
@@ -428,6 +481,41 @@ export class TranscriptPresenter {
 		return block;
 	}
 
+	// ─── Session events ─────────────────────────────────────────────────────
+
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the presenters ask;
+	 * settled at once. `event` keeps its `type` but may change while the block is on screen (a TTSR
+	 * hit merging more rules): its notice and the presenters' answer follow.
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
+		const { display } = this.#host;
+		const id = `${untrack(event).type}:${++nextEventId}`;
+		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
+		const packed = signal(false);
+		const factory = () => {
+			const fold = cardExpansion(display.toolOutputExpanded);
+			const presentation = computed(() => this.presentationOf(presented()));
+			this.#watchPresentation(() => block, presentation);
+			const visible = () => display.toolActivity() !== "hidden";
+			return (
+				<PresentedBlockNode
+					block={presented}
+					presentation={presentation}
+					expanded={fold.expanded}
+					onToggle={fold.toggle}
+					activityVisible={visible}
+					packed={packed}
+				>
+					{eventFace(event, fold, visible)}
+				</PresentedBlockNode>
+			);
+		};
+		const block = this.#mount(factory, { compact: packed });
+		this.#settle(block);
+		return block;
+	}
+
 	// ─── Tool calls ─────────────────────────────────────────────────────────
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
@@ -456,6 +544,7 @@ export class TranscriptPresenter {
 			name: spec.name,
 			...(spec.tool?.label ? { label: spec.tool.label } : {}),
 			args: spec.args,
+			obfuscator: this.#obfuscator,
 			...(presenter ? { presenter } : {}),
 			resolveToolCommand: toolCommandResolver(spec.tool),
 			shellVisualization: display.shellVisualization.peek(),
@@ -464,15 +553,18 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		if (editMode) call.setRenderContext({ editMode });
+		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
+		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
-		// does not hold (a rebuild would pin the transcript behind it).
+		// (its result dated by history) does not hold (a rebuild would pin the transcript behind it).
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
+			// The call is made outside the block's scope: it goes when the block does.
+			onCleanup(() => call.dispose());
 			if (striking) {
 				const facts = call.facts;
 				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
@@ -527,9 +619,15 @@ export class TranscriptPresenter {
 			call,
 			updateArgs: args => call.updateArgs(args),
 			updateStreamPreview: preview => call.updateStreamPreview(preview),
-			updateResult: (result, partial) => {
-				call.updateResult(result, partial);
-				if (striking && !partial && completesTasks(result) && untrack(call.facts.startedAt) !== undefined) {
+			updateResult: (result, partial, _toolCallId, at) => {
+				call.updateResult(result, partial, at);
+				if (
+					striking &&
+					at === undefined &&
+					!partial &&
+					completesTasks(result) &&
+					untrack(call.facts.startedAt) !== undefined
+				) {
 					clearTimeout(strikeEnd);
 					striking.set(true);
 					strikeEnd = setTimeout(() => striking.set(false), TODO_STRIKE_HOLD_MS);
@@ -537,7 +635,7 @@ export class TranscriptPresenter {
 				settleIfFinal(result, partial);
 			},
 			setArgsComplete: () => call.setArgsComplete(),
-			setExecutionStarted: () => call.setExecutionStarted(),
+			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
 			parkAsBackground: () => {},
 			seal: () => {
 				call.seal();
@@ -545,6 +643,33 @@ export class TranscriptPresenter {
 			},
 			rename: newId => presentedId.set(newId),
 		};
+	}
+
+	/**
+	 * Mount the files a settled `toolName` call changed outside the edit tools (`details.changes`:
+	 * `sed -i` in a bash run, the Python an eval cell ran), each as the settled card of the edit or
+	 * write call that would have made the change, after what the transcript holds. `at` dates them
+	 * (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		const { viewSession } = this.#host;
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const spec: ToolCallSpec = {
+				name: change.name,
+				args: change.args,
+				// The built-in's card (its label, edit mode) even when an extension tool took the name.
+				tool: viewSession.hasBuiltInTool(change.name) ? viewSession.getToolByName(change.name) : undefined,
+				id: change.id,
+				cwd: viewSession.sessionManager.getCwd(),
+				...(at !== undefined ? { timestamp: at } : {}),
+			};
+			// The built-in presenter: the change carries the built-in's details.
+			const pending = this.#presentCard(spec, true, undefined);
+			this.register(pending.block, { kind: "tool", tool: pending });
+			pending.setExecutionStarted(change.id, at);
+			pending.updateResult(change.result, false, change.id, at);
+			pending.seal();
+		}
 	}
 
 	/** A built-in `write` to a reply URL: its content drawn as assistant prose. */
@@ -598,7 +723,7 @@ export class TranscriptPresenter {
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
 		const { display } = this.#host;
-		const group = new ReadGroup({ showContentPreview: display.readPreview.peek() });
+		const group = new ReadGroup({ showContentPreview: display.readPreview.peek(), obfuscator: this.#obfuscator });
 		// Final results by read id: their Spotlight notices follow the group.
 		const finals = signal<ReadonlyMap<string, ToolCallResult>>(new Map());
 		// The last answer per read: one changing while the group has rows in scrollback replays history.
@@ -638,7 +763,9 @@ export class TranscriptPresenter {
 			updateStreamPreview: () => {},
 			updateResult: (result, partial, id) => {
 				group.updateResult(result as ReadResult, partial, id);
-				if (!partial && id !== undefined) finals.set(new Map(finals.peek()).set(id, result));
+				if (!partial && id !== undefined) {
+					finals.set(new Map(finals.peek()).set(id, providerDisplayData(result, this.#obfuscator())));
+				}
 			},
 			// A group shows each read's state through its result.
 			setArgsComplete: () => {},
@@ -690,10 +817,6 @@ export class TranscriptPresenter {
 	clearPendingExecRuns(): void {
 		this.#pendingRuns = [];
 		this.#host.pendingShellRuns.clear();
-	}
-
-	get hasPendingExecRuns(): boolean {
-		return this.#pendingRuns.length > 0;
 	}
 
 	#mountRun(run: ExecRun, message: Signal<BashExecutionMessage | PythonExecutionMessage>): TranscriptBlock {
@@ -788,6 +911,34 @@ function PresentedBlockNode(props: {
 		>
 			{props.children}
 		</PresentedBlock>
+	);
+}
+
+/** Event blocks mounted so far: the counter behind their process-unique ids. */
+let nextEventId = 0;
+
+/** omp's own notice for `event`, folding with `fold`; a TTSR notice lists the rules `event` has now. */
+function eventFace(
+	event: Accessor<TranscriptEvent>,
+	fold: { readonly expanded: Accessor<boolean>; readonly toggle: (collapsed: boolean) => void },
+	visible: Accessor<boolean>,
+): JSXNode {
+	const first = untrack(event);
+	if (first.type === "todo_reminder")
+		return (
+			<TodoReminder todos={first.todos} attempt={first.attempt} maxAttempts={first.maxAttempts} visible={visible} />
+		);
+	const rules = () => {
+		const current = event();
+		return current.type === "ttsr_triggered" ? current.rules : first.rules;
+	};
+	return (
+		<TtsrNotice
+			rules={rules}
+			expanded={fold.expanded}
+			onToggle={expanded => fold.toggle(!expanded)}
+			visible={visible}
+		/>
 	);
 }
 

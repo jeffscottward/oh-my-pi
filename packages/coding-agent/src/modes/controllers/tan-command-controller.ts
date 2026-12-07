@@ -8,20 +8,31 @@ import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text"
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import * as sdk from "../../sdk";
 import type { AgentSession } from "../../session/agent-session";
+import { writeArtifact } from "../../session/artifacts";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
-import { createSubagentSettings, followMCPTools } from "../../task/executor";
+import {
+	createSubagentSettings,
+	followMCPTools,
+	type ObservedSubagentRun,
+	observeSubagentRun,
+	recordMCPToolGrants,
+} from "../../task/executor";
 import { generateTaskName } from "../../task/name-generator";
 import { AgentOutputManager } from "../../task/output-manager";
+import type { AgentDefinition, SubagentRunEnd } from "../../task/types";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
+import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
 
+/** What a tan's observer frames name it: the registry's `tan` type, with the runtime-neutral source a revived tan reports. */
+const TAN_AGENT: Pick<AgentDefinition, "name" | "source"> = { name: "tan", source: "user" };
 const TAN_LABEL_PREVIEW_LENGTH = 80;
 const TAN_NAME_SYSTEM_PROMPT = prompt.render(tanNamePrompt);
 /** How long dispatch waits on the small model for a name before falling back to a random one. */
@@ -86,13 +97,36 @@ async function generateTanName(session: AgentSession, work: string): Promise<str
 	}
 }
 
-function extractAssistantText(message: AssistantMessage | undefined): string {
-	if (!message) return "";
-	return message.content
-		.filter(content => content.type === "text")
-		.map(content => content.text)
-		.join("")
-		.trim();
+/**
+ * Publish a finished tan's report as its `<id>.md` in `dir`, which `agent://<id>` serves as a
+ * subagent's output; `false` when the write failed or the tan was cancelled during it.
+ */
+async function publishTanReport(dir: string, id: string, report: string, signal: AbortSignal): Promise<boolean> {
+	const file = path.join(dir, `${id}.md`);
+	try {
+		// A message output has no sidecar; an orphan `<id>.json` left beside it would
+		// answer `agent://<id>/<field>` with another agent's data.
+		await fs.rm(path.join(dir, `${id}.json`), { force: true });
+		await writeArtifact(file, report);
+		// Cancelled while the report was written: the tan ends aborted and publishes nothing.
+		if (signal.aborted) {
+			await fs.rm(file, { force: true });
+			return false;
+		}
+		return true;
+	} catch (error) {
+		logger.warn("Failed to publish tan report", {
+			path: file,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return false;
+	}
+}
+
+/** How a tan's run ended, by its last reply: stopped by the user, failed at its provider, else completed. */
+function tanRunEnd(last: AssistantMessage | undefined): SubagentRunEnd {
+	if (last?.stopReason === "aborted") return "aborted";
+	return last?.stopReason === "error" ? "failed" : "completed";
 }
 
 async function removeCloneSession(cloneFile: string): Promise<void> {
@@ -146,6 +180,7 @@ export class TanCommandController {
 		const toolNames = session.getEnabledToolNames();
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
+		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerTools = session.agent.normalizedTools();
 		const modelRegistry = session.modelRegistry;
@@ -162,6 +197,8 @@ export class TanCommandController {
 		const parentExtensionRoots = session.effectiveExtensionRoots;
 		const ownerId = session.getAgentId() ?? MAIN_AGENT_ID;
 		const mcpManager = this.ctx.mcpManager;
+		const eventBus = this.ctx.eventBus;
+		const subagentEventBus = this.ctx.subagentEventBus;
 		const cwd = this.ctx.sessionManager.getCwd();
 		const parentArtifactsDir = this.ctx.sessionManager.getArtifactsDir();
 		// Snapshot the parent session's local:// mapping when dispatching. The
@@ -202,6 +239,7 @@ export class TanCommandController {
 		let jobId = "";
 		try {
 			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
+				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile: cloneFile,
@@ -224,11 +262,19 @@ export class TanCommandController {
 					if (signal.aborted) throw new Error("Aborted before execution");
 
 					let clone: AgentSession | undefined;
+					// Reports the run to the tray, HUD and agent hub; the job below delivers its result.
+					let observed: ObservedSubagentRun | undefined;
+					// A run that throws without being aborted failed.
+					let ended: SubagentRunEnd = "failed";
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
 					// so the clone follows MCP reloads for its whole run. A fork of the owner
-					// starts from the owner's view, so it renders the owner's exact tools.
+					// starts from the owner's view, so it renders the owner's exact tools; its
+					// close keeps the view's grants on the tan's record, where its revive reads them.
 					const mcpFollower = mcpManager
-						? followMCPTools(mcpManager, { scope: cloneManager.getSessionId() })
+						? followMCPTools(mcpManager, {
+								scope: cloneManager.getSessionId(),
+								onClose: recordMCPToolGrants(cloneId),
+							})
 						: undefined;
 					try {
 						try {
@@ -242,6 +288,8 @@ export class TanCommandController {
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
+								advertiseVibeTools: VIBE_TOOL_NAMES.some(name => toolNames.includes(name)),
+								hasEditTool,
 								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
 								providerPromptCacheKey: parentPromptCacheKey,
 								taskPromptCacheKey,
@@ -252,13 +300,16 @@ export class TanCommandController {
 								enableMCP: false,
 								mcpTools: mcpFollower?.proxyTools(),
 								mcpToolScope: mcpFollower?.scope,
+								syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 								enableLsp,
 								agentId: cloneId,
-								agentDisplayName: "tan",
+								agentDisplayName: TAN_AGENT.name,
 								parentTaskPrefix: cloneId,
 								tanFork: true,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
+								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
+								rootSessionId: parentLocalSessionId,
 								agentRegistry,
 								disableExtensionDiscovery: true,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])
@@ -391,11 +442,26 @@ export class TanCommandController {
 							// it is a tangential fork — its parent owns the prior conversation;
 							// this agent must focus exclusively on the user's request.
 							injectContextSwitch();
+							observed = observeSubagentRun(clone, {
+								id: cloneId,
+								agent: TAN_AGENT,
+								assignment: trimmedWork,
+								eventBus,
+								subagentEventBus,
+								sessionFile: cloneFile,
+							});
 							await clone.prompt(trimmedWork, { attribution: "user", images });
 							await clone.waitForIdle();
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());
-							return extractAssistantText(clone.getLastAssistantMessage()) || "(no output)";
+							ended = tanRunEnd(clone.getLastAssistantMessage());
+							// Its final report turn, picked as a message-result subagent's result is.
+							const report = observed.report()?.trim();
+							const agentOutputPublished =
+								ended === "completed" && !signal.aborted && report
+									? await publishTanReport(sessionDir, cloneId, report, signal)
+									: false;
+							return { text: report || "(no output)", agentOutputPublished };
 						} finally {
 							unsubscribeCompaction();
 							signal.removeEventListener("abort", abortClone);
@@ -407,6 +473,7 @@ export class TanCommandController {
 						// treats it as a transcript-only parked agent. An aborted tan is
 						// terminal — let dispose unregister it.
 						if (clone) {
+							observed?.end(signal.aborted ? "aborted" : ended);
 							if (signal.aborted) {
 								agentRegistry.setStatus(cloneId, "aborted");
 								await clone.dispose();

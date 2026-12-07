@@ -1,23 +1,10 @@
 /**
- * The app's theme service: one pi-tui {@link ThemeController} that publishes
- * the active theme to `currentTheme()`.
- *
- * - Settings drive it: the dark/light theme slots, the symbol preset and
- *   color-blind mode (the `effect(...)` registrations in `modes/settings.ts`
- *   call {@link setThemeSlot}, {@link setSymbolPreset}, {@link setColorBlindMode}).
- *   Values that arrive before {@link initTheme} are remembered and used by it.
- * - The terminal drives auto mode, color depth and emoji glyph forms: {@link followTerminal}
- *   feeds driver capabilities (appearance, color support, emoji support) to the controller.
- *   Before a driver runs, the environment's capabilities stand in.
- * - Explicit switches ({@link setTheme}) leave auto mode until
- *   {@link enableAutoTheme}; the theme picker previews with
- *   {@link previewTheme} and ends the preview with {@link endThemePreview}.
- * - With `watch`, the active custom theme file reloads when it changes.
- *
- * Non-reactive callers (CLI output, commands) read `currentTheme()` at use
- * time; reactive UI reads it inside painters and components, which repaint on
- * every switch. {@link onThemeChange} tells the shell whether a switch was
- * transient (preview, terminal appearance) or should also redraw history.
+ * The app's theme service: one pi-tui {@link ThemeController} publishing the active theme to
+ * `currentTheme()`. Settings feed the slots, symbol preset and color-blind mode (remembered when
+ * set before {@link initTheme}); {@link followTerminal} feeds auto mode, color depth and emoji
+ * forms (the environment's capabilities stand in until a driver runs); {@link setTheme} leaves
+ * auto mode until {@link enableAutoTheme}. {@link onThemeChange} tells the shell whether a switch
+ * was transient (preview, terminal appearance) or should also redraw history.
  */
 import * as path from "node:path";
 import { getCustomThemesDir } from "@oh-my-pi/pi-utils/dirs";
@@ -33,6 +20,7 @@ import {
 	type ThemeCapabilities,
 	type ThemeChangeCause,
 	ThemeController,
+	type ThemeLoadError,
 	type ThemeResult,
 } from "@oh-my-pi/pi-tui/theme/runtime";
 export type { ThemeCapabilities } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -55,21 +43,14 @@ export interface ThemeInitOptions extends ThemePreferences {
 	readonly watch?: boolean;
 	/** The terminal to follow until {@link followTerminal} attaches a driver (default: the environment's). */
 	readonly capabilities?: ThemeCapabilities;
-	/**
-	 * The background's appearance until a terminal reports it, in place of the environment's guess
-	 * (the startup frame passes what the terminal reported last launch).
-	 */
+	/** The background's appearance until a terminal reports it (default: the environment's guess). */
 	readonly appearance?: "dark" | "light";
 }
 
 /** A published theme switch. */
 export interface ThemeChange {
 	readonly cause: ThemeChangeCause;
-	/**
-	 * A transient repaint (preview or its end, terminal appearance or depth):
-	 * the live UI repaints, history already written stays as it is. Other
-	 * switches also redraw history so scrolled-back output matches.
-	 */
+	/** Transient (preview, terminal appearance or depth): only the live UI repaints, not history. */
 	readonly ephemeral: boolean;
 }
 
@@ -88,6 +69,8 @@ export interface ThemeExportColors {
 
 const listeners = new Set<(change: ThemeChange) => void>();
 let preferences: ThemePreferences = {};
+/** Symbol preset the terminal dictates over the preference ({@link setTerminalSymbolPreset}). */
+let terminalSymbolPreset: SymbolPreset | undefined;
 let controller: ThemeController | undefined;
 /** What the theme last followed: the driver's capabilities, else the environment's. */
 let followed: ThemeCapabilities | undefined;
@@ -121,7 +104,10 @@ export function initTheme(options: ThemeInitOptions = {}): void {
 	followed = capabilities ?? environmentCapabilities();
 	if (appearance) followed = { ...followed, dark: appearance === "dark" };
 	controller?.dispose();
-	controller = new ThemeController(preferences, publish);
+	controller = new ThemeController(
+		{ ...preferences, symbolPreset: terminalSymbolPreset ?? preferences.symbolPreset },
+		publish,
+	);
 	controller.initSync(followed);
 	if (watch) controller.watch();
 }
@@ -134,6 +120,11 @@ export function ensureTheme(): void {
 /** Name of the active theme (the remembered one while a preview shows). */
 export function getCurrentThemeName(): string | undefined {
 	return controller?.name;
+}
+
+/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
+export function getThemeLoadError(): ThemeLoadError | undefined {
+	return controller?.loadError;
 }
 
 /** The preferences in effect (settings values and session overrides such as the Glyph Protocol `nerd` upgrade). */
@@ -210,10 +201,24 @@ export async function setThemeSlot(appearance: "dark" | "light", name: string): 
 	await controller?.setSlot(appearance, name);
 }
 
-/** Symbol preset override (`symbolPreset`); unset uses the theme file's preset. */
+/**
+ * Symbol preset override (`symbolPreset`); unset uses the theme file's preset. A terminal's preset
+ * ({@link setTerminalSymbolPreset}) outranks it until cleared.
+ */
 export async function setSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
 	preferences = { ...preferences, symbolPreset: preset };
-	await controller?.setSymbolPreset(preset);
+	if (terminalSymbolPreset === undefined) await controller?.setSymbolPreset(preset);
+}
+
+/**
+ * Symbol preset the terminal itself dictates, outranking the `symbolPreset` preference across
+ * {@link initTheme} restarts and preference writes; `undefined` hands the preference back. The app
+ * frame sets `nerd` while Tern renders it natively (Tern draws omp's icons with its own Nerd Font).
+ */
+export async function setTerminalSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
+	if (preset === terminalSymbolPreset) return;
+	terminalSymbolPreset = preset;
+	await controller?.setSymbolPreset(preset ?? preferences.symbolPreset);
 }
 
 /** Color-blind mode (`colorBlindMode`): diff additions shift from green toward blue. */

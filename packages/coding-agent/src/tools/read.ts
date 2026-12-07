@@ -22,9 +22,9 @@ import {
 	logger,
 	parseHeifImageMimeType,
 	parseImageMetadata,
+	parseSpillUrl,
 	prompt,
 	readImageMetadata,
-	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
@@ -33,6 +33,7 @@ import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
 import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
+import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
@@ -82,6 +83,7 @@ import {
 	scanFileForConflicts,
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
+import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
@@ -89,7 +91,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
-	resolveReadPathAsync,
+	resolveReadPath,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -100,6 +102,7 @@ import { type LineRange } from "./line-ranges";
 import { splitPathAndSel } from "./details/read";
 import { resolveArchiveReadPath } from "./read-archive-path";
 import {
+	appendReadBoundsNotice,
 	appendReadNotice,
 	BRACKET_CONTEXT_ELLIPSIS,
 	buildInMemoryMultiRangeResult,
@@ -199,7 +202,7 @@ import {
 	cfgReadSummarizeEnabled,
 	cfgReadSummarizeProse,
 } from "./settings";
-import { cfgImagesAutoResize } from "../modes/settings";
+import { cfgImagesNoAutoResize } from "../modes/settings";
 
 /** Largest profile (`*.sample.txt`, `*.cpuprofile`) converted to a bottleneck summary; bigger files read as plain text. */
 const MAX_PROFILE_SUMMARY_BYTES = 32 * 1024 * 1024;
@@ -357,6 +360,71 @@ function addColumnCut(
 	const last = Math.max(cut.last, lineNumber);
 	if (lineNumber < cut.first) return { maxColumn, first: lineNumber, last, firstBytes: sourceBytes };
 	return { ...cut, maxColumn, last };
+}
+
+/** The column cuts one read's display applied: their merged range and the cut line numbers. */
+interface ColumnCutLog {
+	cut: ColumnCut | undefined;
+	lines: Set<number> | undefined;
+}
+
+function logColumnCut(log: ColumnCutLog, maxColumns: number, lineNumber: number, sourceBytes: number): void {
+	log.cut = addColumnCut(log.cut, maxColumns, lineNumber, sourceBytes);
+	(log.lines ??= new Set()).add(lineNumber);
+}
+
+/**
+ * `lines` (numbered from `startLine`) as displayed within `maxColumns`, logging each cut. Column truncation is
+ * display-only: `lines` must stay byte-for-byte with the source, so a cut clones the array instead of editing it.
+ * `prefixLines` gives a line's source size when only its head was collected.
+ */
+function cutDisplayLines(
+	log: ColumnCutLog,
+	maxColumns: number,
+	lines: string[],
+	startLine: number,
+	prefixLines: Map<number, number> | undefined,
+): string[] {
+	let cloned: string[] | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const { text, wasTruncated } = truncateLine(lines[i], maxColumns);
+		if (!wasTruncated) continue;
+		cloned ??= lines.slice();
+		cloned[i] = text;
+		logColumnCut(log, maxColumns, startLine + i, prefixLines?.get(i) ?? Buffer.byteLength(lines[i], "utf-8"));
+	}
+	return cloned ?? lines;
+}
+
+/**
+ * The `lineText` of bracket-context rendering: a displayed line as already cut, any context line cut within
+ * `maxColumns` (logged) unless the columns are uncapped.
+ */
+function blockContextLineText(
+	log: ColumnCutLog,
+	maxColumns: number,
+	displayLineByNumber: ReadonlyMap<number, string>,
+): (lineNumber: number, sourceText: string) => string {
+	return (lineNumber, sourceText) => {
+		const visibleText = displayLineByNumber.get(lineNumber);
+		if (visibleText !== undefined) return visibleText;
+		if (maxColumns <= 0) return sourceText;
+		const truncated = truncateLine(sourceText, maxColumns);
+		if (truncated.wasTruncated) {
+			logColumnCut(log, maxColumns, lineNumber, Buffer.byteLength(sourceText, "utf-8"));
+		}
+		return truncated.text;
+	};
+}
+
+/** Prefix the suffix-match notice to the first text block of `content` when the path was suffix-resolved. */
+function noteSuffixResolution(
+	content: ReadonlyArray<TextContent | ImageContent>,
+	suffixResolution: ReadToolDetails["suffixResolution"],
+): void {
+	if (!suffixResolution) return;
+	const firstText = content.find((entry): entry is TextContent => entry.type === "text");
+	if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
 }
 
 /**
@@ -1129,7 +1197,7 @@ function isSingleWebUrl(readPath: string): boolean {
  * Reads files with support for images, converted documents (via markit), and text.
  * Directories return a formatted listing with modification times.
  */
-export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
+export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
 	readonly name = "read";
 	readonly readsSkillUris = true;
 	readonly approval = (args: unknown): ToolTier => {
@@ -1176,6 +1244,29 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (path.isAbsolute(key) && !approvalTargetNamesFile(key)) return [approvalDirectoryKey(key)];
 		return [key];
 	};
+	/**
+	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
+	 * unknown for a `;` list. A URL whose handler rewrites a local file (`conflict://N`) names that file, so reads
+	 * stay ordered with writes to that file and its conflict URLs; `undefined` when the handler cannot name it.
+	 */
+	touchedFiles(args: unknown): readonly string[] | undefined {
+		const readPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		if (isSingleWebUrl(readPath)) return [];
+		if (readPath.includes(";")) return undefined;
+		let rewritten: string | undefined | null;
+		try {
+			const router = InternalUrlRouter.instance();
+			const target = recoverConflictUriPrefix(splitImageQuestionTarget(readPath).path);
+			rewritten = router.rewrittenFile(router.split(target.path).path, this.session);
+		} catch {
+			return undefined;
+		}
+		if (rewritten !== null) {
+			const key = rewritten === undefined ? undefined : approvalTargetKey(this.session.cwd, rewritten);
+			return key === undefined ? undefined : [key];
+		}
+		return this.approvalCacheTargets(args);
+	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
 	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
@@ -1184,7 +1275,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		return prompt.render(readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
 			HAS_LINE_NUMBERS: displayMode.lineNumbers,
-			BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
 		});
 	}
 	/**
@@ -1403,7 +1493,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		let image: ImageContent = { type: "image", data: png.data, mimeType: png.mimeType };
 		let dimensionNote: string | undefined;
-		if (cfgImagesAutoResize.get(this.session.settings)) {
+		if (!cfgImagesNoAutoResize.get(this.session.settings)) {
 			try {
 				const resized = await resizeImage(image, {
 					excludeWebP: webpExclusionForModel(this.session.getActiveModel?.()),
@@ -1449,10 +1539,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			questionPath: readPath,
 			signal,
 		});
-		if (suffixResolution) {
-			const firstText = loaded.content.find((entry): entry is TextContent => entry.type === "text");
-			if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
-		}
+		noteSuffixResolution(loaded.content, suffixResolution);
 		const image = loaded.content.find((entry): entry is ImageContent => entry.type === "image");
 		const details: ReadToolDetails = {
 			...loaded.details,
@@ -1517,7 +1604,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const imageLoadOptions = {
 				path: readPath,
 				cwd: this.session.cwd,
-				autoResize: cfgImagesAutoResize.get(this.session.settings),
+				autoResize: !cfgImagesNoAutoResize.get(this.session.settings),
 				maxBytes: MAX_IMAGE_SIZE,
 				resolvedPath: absolutePath,
 				excludeWebP: webpExclusionForModel(resolved?.model ?? this.session.getActiveModel?.()),
@@ -1588,6 +1675,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		/** Target the in-body continuation hints name (a located read's URL, else empty). */
 		selectorBase: string,
 		signal: AbortSignal | undefined,
+		contextMaxColumns: number,
+		/** Spill reads keep full lines and share one byte budget across ranges. */
+		spillTarget: string | undefined,
 		allowBridge = true,
 	): Promise<{
 		outputText: string;
@@ -1612,10 +1702,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					entityLabel: "file",
 					raw: rawSelector,
 				});
-				if (suffixResolution) {
-					const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
-					if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
-				}
+				noteSuffixResolution(bridgeResult.content, suffixResolution);
 				return { outputText: "", columnCut: undefined, bridgeResult };
 			} catch (error) {
 				logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
@@ -1624,32 +1711,51 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const shouldAddHashLines = !rawSelector && displayMode.hashLines;
 		const shouldAddLineNumbers = rawSelector ? false : shouldAddHashLines ? false : displayMode.lineNumbers;
-		const maxColumns = resolveOutputMaxColumns(this.session.settings);
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		let skippedRanges = 0;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
-		let columnCut: ColumnCut | undefined;
-		let cutLines: Set<number> | undefined;
+		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
+		const maxColumns = spillTarget ? 0 : contextMaxColumns;
+		const rangeBound = (range: LineRange, start = range.startLine) =>
+			range.endLine !== undefined ? `${start}-${range.endLine}` : `${start}-`;
+		// Spill reads skip the outer inline cap, so their ranges share the budget one range of the same length gets.
+		const spillBudget = Math.max(
+			DEFAULT_MAX_BYTES,
+			Math.min(
+				ranges.reduce(
+					(sum, range) =>
+						sum + (range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit),
+					0,
+				),
+				DEFAULT_MAX_LINES,
+			) * 512,
+		);
+		let spillBytes = 0;
 		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
 
-		for (const range of ranges) {
+		for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
+			const range = ranges[rangeIndex];
 			const rangeStart = range.startLine - 1; // 0-indexed
 			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
 			const maxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
 
 			// The file is already in memory for everything within the snapshot byte
 			// cap, so slice ranges out of it instead of re-streaming per range. Raw
-			// mode keeps CR bytes, so it slices the original segments instead.
+			// mode keeps CR bytes and spill reads charge full lines to the budget,
+			// so both collect byte-bounded windows instead.
 			let collectedLines: string[];
 			let totalFileLines: number;
 			let endsTerminated = false;
 			let prefixLines: Map<number, number> | undefined;
 			let stoppedInRange = false;
-			const maxBytesForRead = Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
-			if (fullLines) {
+			let oversizedLine: ReadLineWindow["byteLimitLine"];
+			const readBudget = spillTarget ? spillBudget : Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
+			const maxBytesForRead = readBudget - spillBytes;
+			if (fullLines && !spillTarget) {
 				totalFileLines = fullLines.length;
 				collectedLines = fullLines.slice(rangeStart, rangeStart + maxLines);
 			} else {
@@ -1670,42 +1776,50 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				// A raw range keeps its last line's terminator: every line has one but an unterminated final line.
 				endsTerminated =
 					!window.reachedEof || rangeStart + collectedLines.length < totalFileLines || window.hasTrailingNewline;
+				if (spillTarget) spillBytes += window.collectedBytes;
+				// A line larger than the whole budget cannot be continued by line range.
+				const limitLine = window.byteLimitLine;
+				if (
+					spillTarget &&
+					!rawSelector &&
+					stoppedInRange &&
+					collectedLines.length === 0 &&
+					limitLine &&
+					limitLine.byteLength > readBudget
+				) {
+					oversizedLine = limitLine;
+				}
 			}
 
-			const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}-`;
+			const bound = rangeBound(range);
 			if (rangeStart >= totalFileLines) {
+				skippedRanges++;
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
-			if (stoppedInRange) {
-				const nextLine = range.startLine + collectedLines.length;
-				const rest = range.endLine !== undefined ? `${nextLine}-${range.endLine}` : `${nextLine}-`;
+			let budgetSpent = false;
+			if (oversizedLine) {
+				const lineNumber = oversizedLine.index + 1;
 				notices.push(
-					`[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(maxBytesForRead)} read budget. Use ${selectorBase}:${rest} to continue]`,
+					`[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
+						readBudget,
+					)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
+				);
+			} else if (stoppedInRange) {
+				const nextLine = range.startLine + collectedLines.length;
+				// A spill read's ranges share the budget, so the continuation carries every later range too.
+				budgetSpent = spillTarget !== undefined;
+				const rest = [rangeBound(range, nextLine)];
+				if (budgetSpent) for (const later of ranges.slice(rangeIndex + 1)) rest.push(rangeBound(later));
+				notices.push(
+					`[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(readBudget)} read budget. Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rest.join(",")} to continue]`,
 				);
 			}
 
-			// Column truncation is display-only; clone before stamping ellipsis so
-			// the original on-disk lines stay intact for display reconstruction.
-			let displayLines: string[] = collectedLines;
-			if (!rawSelector && maxColumns > 0) {
-				let cloned: string[] | undefined;
-				for (let i = 0; i < collectedLines.length; i++) {
-					const { text, wasTruncated } = truncateLine(collectedLines[i], maxColumns);
-					if (wasTruncated) {
-						if (!cloned) cloned = collectedLines.slice();
-						cloned[i] = text;
-						columnCut = addColumnCut(
-							columnCut,
-							maxColumns,
-							range.startLine + i,
-							prefixLines?.get(i) ?? Buffer.byteLength(collectedLines[i], "utf-8"),
-						);
-						(cutLines ??= new Set()).add(range.startLine + i);
-					}
-				}
-				if (cloned) displayLines = cloned;
-			}
+			const displayLines =
+				!rawSelector && maxColumns > 0
+					? cutDisplayLines(cuts, maxColumns, collectedLines, range.startLine, prefixLines)
+					: collectedLines;
 			if (displayLines.length > 0) {
 				const endLine = range.startLine + displayLines.length - 1;
 				visibleSpans.push({ startLine: range.startLine, endLine });
@@ -1717,6 +1831,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					blocks.push(formatTextWithMode(blockText, range.startLine, shouldAddHashLines, shouldAddLineNumbers));
 				}
 			}
+			if (budgetSpent) break;
 		}
 
 		let outputText: string;
@@ -1728,24 +1843,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				fullLines,
 				visibleSpans,
 				{ path: absolutePath, text: buffered?.normalizedText },
-				{
-					lineText: (lineNumber, sourceText) => {
-						const visibleText = displayLineByNumber.get(lineNumber);
-						if (visibleText !== undefined) return visibleText;
-						if (maxColumns <= 0) return sourceText;
-						const truncated = truncateLine(sourceText, maxColumns);
-						if (truncated.wasTruncated) {
-							columnCut = addColumnCut(
-								columnCut,
-								maxColumns,
-								lineNumber,
-								Buffer.byteLength(sourceText, "utf-8"),
-							);
-							(cutLines ??= new Set()).add(lineNumber);
-						}
-						return truncated.text;
-					},
-				},
+				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
 			);
 			const firstLine = entries.find(entry => entry.kind === "line");
 			displayContent = {
@@ -1763,7 +1861,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
 				: getEditStore(this.session).recordSnapshotFile(absolutePath);
 			if (tag) {
-				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cutLines);
+				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 			}
 		} else if (rawSelector && visibleSpans.length > 0) {
@@ -1781,8 +1879,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			rowPrefixes: shouldAddHashLines || shouldAddLineNumbers,
 			raw: rawSelector || undefined,
 		};
-		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
-		return { outputText, columnCut, details };
+		if (notices.length > 0) {
+			const notice = notices.join("\n");
+			const allRangesSkipped = skippedRanges === ranges.length;
+			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
+		}
+		return { outputText, columnCut: cuts.cut, details };
 	}
 
 	async execute(
@@ -1792,12 +1894,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		// Running beside an earlier call that may write (a `bash` before this read
-		// in the same message), the read could finish before that write lands. The
-		// model sees the batch's results only after every call ends, so waiting for
-		// those calls costs no turn latency. A single web fetch reads nothing on disk.
-		const earlierEffects = isSingleWebUrl(params.path) ? undefined : toolContext?.toolCall?.earlierEffectsSettled;
-		if (earlierEffects) await untilAborted(signal, earlierEffects);
+		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
+		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
+		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
+		const earlier = isSingleWebUrl(params.path)
+			? undefined
+			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(params)));
+		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, params, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
 		const list = innerDetails?.[kReadList];
@@ -1872,6 +1975,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		toolContext?: AgentToolContext,
 		plainWindow?: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
@@ -1925,6 +2029,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						details: { ...entry.details },
 						sourceUrl: entry.details.finalUrl,
 						entityLabel: "URL output",
+						programmatic,
 						immutable: true,
 					});
 				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > entry.content.split("\n").length) {
@@ -1948,10 +2053,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const normalizedScheme = extractUriScheme(normalizedPath);
 		const schemeSpec = normalizedScheme ? internalRouter.spec(normalizedScheme) : undefined;
 		const selectorFreeRaw =
-			toolContext?.programmatic === true &&
-			/:raw$/i.test(normalizedPath) &&
-			schemeSpec !== undefined &&
-			schemeSpec.selectors !== "lines";
+			programmatic && /:raw$/i.test(normalizedPath) && schemeSpec !== undefined && schemeSpec.selectors !== "lines";
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
@@ -1985,7 +2087,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						throw new ToolError("JSON selectors require a regular SSH file, not a directory.");
 					const content =
 						typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
-					return readJson(this.session, { url: peeled.path, content, selector: sshSelector }, peeled.sel, signal);
+					return readJson(
+						this.session,
+						{ url: peeled.path, content, selector: sshSelector },
+						peeled.sel,
+						signal,
+						programmatic,
+					);
 				}
 				if (target.kind === "resource") {
 					try {
@@ -2069,6 +2177,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const programmatic = toolContext?.programmatic === true;
 		const immutable = located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
+		// Spill reads (`local://<N>.log`) keep the full lines the column cap elided from the original output.
+		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
+		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
+		const maxColumns = spillTarget ? 0 : contextMaxColumns;
 		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
 		const selectorBase = located?.url ?? "";
 
@@ -2114,6 +2226,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						return toolResult(details).content(content).sourcePath(sourcePath).done();
 					},
 					signal,
+					programmatic,
 				);
 			}
 
@@ -2139,7 +2252,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (jsonPath.suffixResolution) {
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
 				}
-				return readJson(this.session, jsonPath, literalSplit.sel, signal);
+				return readJson(this.session, jsonPath, literalSplit.sel, signal, programmatic);
 			}
 
 			// JSON admission has ruled out this target (for example, raster image
@@ -2184,7 +2297,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
 
-		let absolutePath = await resolveReadPathAsync(localReadPath, this.session.cwd);
+		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		let isDirectory = false;
@@ -2396,7 +2509,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let details: ReadToolDetails = {};
 		let sourcePath: string | undefined;
 		let pagedSource = false;
-		let columnCut: ColumnCut | undefined;
+		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
 		let truncationInfo:
 			| {
 					result: TruncationResult;
@@ -2493,6 +2606,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					},
 					sourcePath: absolutePath,
 					entityLabel: "document",
+					programmatic,
 				});
 			} else if (result.error) {
 				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
@@ -2534,6 +2648,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 			// Unbounded schemes (instruction documents) read whole: no summary, no result limits.
 			// So does a program's `:raw` read: it parses the bytes, so a page or a cut line would corrupt them.
+			// Only model-facing raw calls reach the disk range formatters below.
 			if (located?.spec.unbounded || (programmatic && isRawSelector(parsed))) {
 				const text = buffered?.strippedText ?? (await Bun.file(absolutePath).text());
 				return buildInMemorySelectorResult(this.session, text, parsed, {
@@ -2541,6 +2656,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					sourcePath: absolutePath,
 					entityLabel: "file",
 					ignoreResultLimits: true,
+					programmatic,
 					immutable,
 				});
 			}
@@ -2608,13 +2724,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						suffixResolution,
 						selectorBase,
 						undefined, // plain-file read: deterministic and fast, never abort mid-read
+						contextMaxColumns,
+						spillTarget,
 						!located, // located URLs read their backing file directly, as their handlers do
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
 					details = multiResult.details ?? {};
-					columnCut = multiResult.columnCut;
+					cuts.cut = multiResult.columnCut;
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(sel);
@@ -2635,10 +2753,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								entityLabel: "file",
 								raw: isRawSelector(sel),
 							});
-							if (suffixResolution) {
-								const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
-								if (firstText) firstText.text = prependSuffixResolutionNotice(firstText.text, suffixResolution);
-							}
+							noteSuffixResolution(bridgeResult.content, suffixResolution);
 							return bridgeResult;
 						} catch (error) {
 							logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
@@ -2692,9 +2807,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						return Math.min(scaled, threshold - prefixReserve);
 					};
 					// Per-line column cap. Skipped in raw mode so `:raw` always returns
-					// verbatim bytes for paste-back-into-tool workflows. Numbered pages
-					// charge a cut line its capped width, so the budget bounds what is shown.
-					const maxColumns = resolveOutputMaxColumns(this.session.settings);
+					// verbatim bytes for paste-back-into-tool workflows, and for spill reads.
+					// Numbered pages charge a cut line its capped width, so the budget bounds what is shown.
 					const displayColumns = rawSelector ? 0 : maxColumns;
 					const collectWindow = async (
 						firstLine: number,
@@ -2781,7 +2895,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						};
 						const notice = `Line ${requestedStart + 1} is beyond end of file (${totalFileLines} lines total). ${suggestion}`;
 						return toolResult(boundsDetails)
-							.text(appendReadNotice("", notice, boundsDetails))
+							.text(appendReadBoundsNotice("", notice, boundsDetails, fileSize > 0))
 							.done();
 					}
 
@@ -2793,26 +2907,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					// so the snapshot recorded below can be verified against the live
 					// file. Mutating it with ellipsis-truncated text made every long-line
 					// file uneditable on the next edit attempt.
-					let displayLines: string[] = collectedLines;
-					let cutLines: Set<number> | undefined;
-					if (!rawSelector && maxColumns > 0) {
-						let cloned: string[] | undefined;
-						for (let i = 0; i < collectedLines.length; i++) {
-							const { text, wasTruncated } = truncateLine(collectedLines[i], maxColumns);
-							if (wasTruncated) {
-								if (!cloned) cloned = collectedLines.slice();
-								cloned[i] = text;
-								columnCut = addColumnCut(
-									columnCut,
-									maxColumns,
-									startLineDisplay + i,
-									prefixLines?.get(i) ?? Buffer.byteLength(collectedLines[i], "utf-8"),
-								);
-								(cutLines ??= new Set()).add(startLineDisplay + i);
-							}
-						}
-						if (cloned) displayLines = cloned;
-					}
+					const displayLines =
+						!rawSelector && maxColumns > 0
+							? cutDisplayLines(cuts, maxColumns, collectedLines, startLineDisplay, prefixLines)
+							: collectedLines;
 
 					const displayLineByNumber = new Map<number, string>();
 					for (let i = 0; i < displayLines.length; i++) {
@@ -2911,8 +3009,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						| { text: string; startLine: number; lineNumbers?: Array<number | null> }
 						| undefined;
 					let emittedHashlineHeader = false;
-					const formatText = (text: string, startNum: number): string => {
-						const lineCount = countTextLines(text);
+					// Callers pass the displayed line count: raw text keeps its last line's terminator,
+					// so the count cannot be derived from the text.
+					const formatText = (text: string, startNum: number, lineCount: number): string => {
 						capturedDisplayContent = {
 							text,
 							startLine: startNum,
@@ -2929,24 +3028,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							bracketContextFullLines,
 							[{ startLine: startLineDisplay, endLine: displayedEndLine }],
 							{ path: absolutePath, text: buffered?.normalizedText },
-							{
-								lineText: (lineNumber, sourceText) => {
-									const visibleText = displayLineByNumber.get(lineNumber);
-									if (visibleText !== undefined) return visibleText;
-									if (maxColumns <= 0) return sourceText;
-									const truncated = truncateLine(sourceText, maxColumns);
-									if (truncated.wasTruncated) {
-										columnCut = addColumnCut(
-											columnCut,
-											maxColumns,
-											lineNumber,
-											Buffer.byteLength(sourceText, "utf-8"),
-										);
-										(cutLines ??= new Set()).add(lineNumber);
-									}
-									return truncated.text;
-								},
-							},
+							{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
 						);
 						const firstLine = entries.find(entry => entry.kind === "line");
 						capturedDisplayContent = {
@@ -2971,7 +3053,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								firstLineBytes,
 							)}, exceeds ${formatBytes(maxBytesForRead)} limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]`;
 						} else {
-							outputText = formatText(snippet.text, startLineDisplay);
+							outputText = formatText(snippet.text, startLineDisplay, countTextLines(snippet.text));
 						}
 						if (snippet.text.length === 0) {
 							outputText = `[Line ${startLineDisplay} is ${formatBytes(
@@ -3000,7 +3082,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 					} else if (!reachedEof) {
 						const nextOffset = startLine + userLimitedLines + 1;
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						if (omittedSelectedLine) {
 							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
@@ -3016,7 +3099,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						details = {};
 						sourcePath = absolutePath;
 					} else if (truncation?.truncated) {
-						outputText = formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay, displayLines.length);
 						if (omittedSelectedLine) {
 							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
@@ -3040,7 +3124,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					} else if (!rawSelector && startLine + userLimitedLines < totalFileLines) {
 						const nextOffset = startLine + userLimitedLines + 1;
 
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						outputText += `\n\n[${
 							totalFileLines - (startLine + userLimitedLines)
 						} more lines in file. Use ${selectorBase}:${nextOffset}- to continue]`;
@@ -3048,7 +3133,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						sourcePath = absolutePath;
 					} else {
 						// No truncation, no user limit exceeded
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						details = {};
 						sourcePath = absolutePath;
 					}
@@ -3065,7 +3151,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 
 					if (hashContext?.tag) {
-						recordFullySeenRows(getEditStore(this.session), absolutePath, hashContext.tag, outputText, cutLines);
+						recordFullySeenRows(
+							getEditStore(this.session),
+							absolutePath,
+							hashContext.tag,
+							outputText,
+							cuts.lines,
+						);
 					}
 					if (rawSelector && !immutable && !firstLineExceedsLimit && collectedLines.length > 0) {
 						// A raw read emits no header, but recording the range it displayed
@@ -3189,6 +3281,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (truncationInfo) {
 			resultBuilder.truncation(truncationInfo.result, truncationInfo.options);
 		}
+		const columnCut = cuts.cut;
 		if (columnCut) {
 			// A `:raw:N-N` read gets the budget of a one-line raw page; a cut line past it comes back byte-capped.
 			const rawLineBudget = located?.spec.unspilledPages
@@ -3270,7 +3363,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			}
 			throw new ToolError("The ':img' selector requires a file-backed path.");
 		}
-		const resource = await InternalUrlRouter.instance().resolve(url, sessionResolveContext(this.session, { signal }));
+		// An MCP resource read may ask the user, as a tool call may.
+		const resource = await InternalUrlRouter.instance().resolve(
+			url,
+			sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
+		);
 		if (typeof resource.content !== "string") {
 			// Bytes take the file pipeline under the URL's identity: images and documents by their
 			// content and type, anything else as a binary file (`:raw` reads it verbatim).
@@ -3326,6 +3423,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			entityLabel: notebook ? "notebook" : "resource",
 			ignoreResultLimits:
 				(resource.unbounded ?? spec.unbounded === true) || (programmatic && isRawSelector(parsedSel)),
+			programmatic,
 			immutable: resource.immutable,
 		});
 	}
