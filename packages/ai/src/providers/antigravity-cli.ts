@@ -64,7 +64,7 @@ async function runStep(
 	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
 	const account = agyCredentialKey(options.apiKey);
 	const directory = path.join(agyGeminiDir(), account);
-	await stageAgyCredentials(options.apiKey, directory);
+	await stageAgyCredentials(options.apiKey, directory, { signal: options.signal });
 	const stepOptions = {
 		cwd: options.cwd,
 		reasoning: options.reasoning,

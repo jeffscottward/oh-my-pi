@@ -531,6 +531,105 @@ describe("resolveAgentModelPatterns", () => {
 		expect(resolveAgentModelPatterns({ agentModel, settings, activeModelPattern })).toEqual(expected);
 	});
 
+	test("unconfigured roles keep their built-in chains through default fallbacks and alias cycles", () => {
+		const builtin = (agentModel: string) => resolveAgentModelPatterns({ agentModel, settings: Settings.isolated() });
+		const patterns = (agentModel: string, modelRoles: Roles) =>
+			resolveAgentModelPatterns({ agentModel, settings: roles(modelRoles) });
+		// Advisor stays on the built-in slow chain instead of inheriting default.
+		expect(patterns("@advisor", { default: "local/default" })).toEqual(builtin("@advisor"));
+		// default: @tiny would cycle tiny → smol → default → tiny; the cycle breaks onto the built-in chain.
+		const smolChain = builtin("@smol");
+		expect(smolChain.length).toBeGreaterThan(0);
+		expect(patterns("@tiny", { default: "@tiny" })).toEqual(smolChain);
+		expect(patterns("@smol", { default: "@tiny" })).toEqual(smolChain);
+		expect(patterns("@tiny", { smol: "@tiny:high" })).toEqual(smolChain.map(pattern => `${pattern}:high`));
+	});
+	test("inherits the parent active model instead of the config default for unconfigured smol/slow and default-routed children under failover", () => {
+		const settings = Settings.isolated({
+			modelRoles: {
+				default: "antigravity-cli/gemini-4-neon",
+			},
+		});
+
+		// Unconfigured smol/slow roles inherit the live parent model (Opus) instead of the config default (neon).
+		expect(
+			resolveAgentModelSelection({
+				agentModel: "@smol",
+				settings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual({ patterns: ["antigravity-cli/claude-opus-5-5"], role: "smol" });
+		expect(
+			resolveAgentModelSelection({
+				agentModel: "@slow",
+				settings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual({ patterns: ["antigravity-cli/claude-opus-5-5"], role: "slow" });
+		expect(
+			resolveAgentModelSelection({
+				agentModel: "@task",
+				settings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual({ patterns: ["antigravity-cli/claude-opus-5-5"], role: undefined });
+		expect(
+			resolveAgentModelPatterns({
+				agentModel: "@default:high",
+				settings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual(["antigravity-cli/claude-opus-5-5:high"]);
+
+		// Role aliases explicitly pointing at @default also inherit the live parent model.
+		const defaultDelegatedSettings = Settings.isolated({
+			modelRoles: {
+				default: "antigravity-cli/gemini-4-neon",
+				task: "@default",
+				smol: "@default",
+			},
+		});
+		expect(
+			resolveAgentModelSelection({
+				agentModel: "@task",
+				settings: defaultDelegatedSettings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual({ patterns: ["antigravity-cli/claude-opus-5-5"], role: "task" });
+		expect(
+			resolveAgentModelSelection({
+				agentModel: "@smol",
+				settings: defaultDelegatedSettings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual({ patterns: ["antigravity-cli/claude-opus-5-5"], role: "smol" });
+
+		// Explicit concrete role overrides still win over the parent active model.
+		const explicitRoleSettings = Settings.isolated({
+			modelRoles: {
+				default: "antigravity-cli/gemini-4-neon",
+				smol: "anthropic/claude-haiku-4-5",
+			},
+		});
+		expect(
+			resolveAgentModelSelection({
+				agentModel: "@smol",
+				settings: explicitRoleSettings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).toEqual({ patterns: ["anthropic/claude-haiku-4-5"], role: "smol" });
+
+		// When no default role is configured, unconfigured smol/slow still keep built-in priority defaults.
+		const noDefaultSettings = Settings.isolated({});
+		expect(
+			resolveAgentModelPatterns({
+				agentModel: "@smol",
+				settings: noDefaultSettings,
+				activeModelPattern: "antigravity-cli/claude-opus-5-5",
+			}),
+		).not.toEqual(["antigravity-cli/claude-opus-5-5"]);
+	});
+
 	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {
 		const settings = Settings.isolated();
 		const patterns = resolveAgentModelPatterns({ agentModel: "@slow", settings });
